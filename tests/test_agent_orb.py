@@ -181,6 +181,20 @@ class Logs(unittest.TestCase):
         self.claude("s", "[" * 200_000 + "\n", self.said(NOON, "m1", 0, stop="end_turn"))
         self.assertEqual([e.kind for e in self.read()], ["end"])
 
+    def test_it_does_not_say_that_nobody_works_before_it_has_looked(self):
+        live, view, until = orb.Live(), orb.View(), time.time() + 5
+        self.addCleanup(live.close)
+        view.fit(100, 40, 2.0)
+        self.assertTrue(live.reading)
+        shown = view.draw(orb.World(), NOON, 0, 0, reading=True).text()
+        self.assertIn("Reading today's logs", shown)
+        self.assertNotIn("No agents", shown)
+        while live.reading and time.time() < until:
+            self.assertEqual(live.pull(0), [])
+            time.sleep(.01)
+        self.assertFalse(live.reading)          # there are no logs at all here
+        self.assertIn("No agents at work", view.draw(orb.World(), NOON, 0, 0).text())
+
     def test_leaving_live_mode_stops_its_thread(self):
         before = threading.active_count()
         live = orb.Live()

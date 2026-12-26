@@ -743,6 +743,7 @@ Batch = List[Tuple[Event, bool]]     # the event, and whether it is happening no
 class Source:
     label = ""
     taps = True                      # whether an agent that waits taps on the sphere
+    reading = False                  # whether what happened before the start is still being read
 
     def pull(self, clock: float) -> Batch:
         """Events since the last call."""
@@ -763,6 +764,7 @@ class Live(Source):
     """The logs as they are being written."""
 
     def __init__(self) -> None:
+        self.reading = True
         self.batches: "queue.SimpleQueue[List[Event]]" = queue.SimpleQueue()
         self.watcher = Watcher(day_start(time.time()))
         threading.Thread(target=self.watcher.follow, args=(self.batches,), daemon=True).start()
@@ -778,6 +780,7 @@ class Live(Source):
         while not self.batches.empty():
             recent = time.time() - 5
             out += [(e, e.at > recent) for e in self.batches.get()]
+            self.reading = False     # the first batch comes even if it is empty
         return out
 
 
@@ -1155,7 +1158,7 @@ class View:
         return to_site(n, spin) if n else None
 
     def draw(self, world: World, now: float, clock: float, spin: float, label: str = "",
-             host: Optional[Host] = None, keys: bool = False) -> Canvas:
+             host: Optional[Host] = None, keys: bool = False, reading: bool = False) -> Canvas:
         orb, (cols, rows, _) = self.orb, self.shape
         canvas = Canvas(cols, rows)
         canvas.paste(0, 0, cols, *orb.draw(self.palette, world.film, spin, clock * .05, world.drops, clock))
@@ -1166,17 +1169,17 @@ class View:
                 x, y = orb.project(v)
                 canvas.put(x - 1, y, cells(" %d " % a.number), BADGE if a in waiting else BOLD)
         if self.lines:
-            self._agents(canvas, world, now, orb.rows + 1, live=not label)
+            self._agents(canvas, world, now, orb.rows + 1, live=not label, reading=reading)
             self._figures(canvas, world, rows - 1, label, host, keys)
         return canvas
 
-    def _agents(self, canvas: Canvas, world: World, now: float, top: int, live: bool) -> None:
+    def _agents(self, canvas: Canvas, world: World, now: float, top: int, live: bool, reading: bool) -> None:
         width = min(58, canvas.cols - 4)
         left, name_w = (canvas.cols - width) // 2, max(8, (width - 9) * 2 // 5)
         leads = world.leads()
         if not leads:
             line = "No agents at work. Start Claude Code or Codex, or press d for a demo."
-            line = line if live and len(line) < canvas.cols else "No agents at work."
+            line = "Reading today's logs" if reading else line if live and len(line) < canvas.cols else "No agents at work."
             canvas.put((canvas.cols - len(line)) // 2, top, cells(line), DIM)
             return
         order = {a: (a.state(now) == "waiting", a.last) for a in leads}
@@ -1274,7 +1277,7 @@ def play(args: argparse.Namespace) -> None:
             last = clock
             size = os.get_terminal_size(sys.stdout.fileno())
             view.fit(max(1, size.columns), max(1, size.lines), term.aspect())
-            term.show(view.draw(world, now, clock, spin.angle, source.label, host, clock < hint))
+            term.show(view.draw(world, now, clock, spin.angle, source.label, host, clock < hint, source.reading))
             if source.over(clock):
                 switch(Live())
             busy = world.drops or abs(spin.speed) > 1
