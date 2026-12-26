@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agent-orb"
+dynamic = ["version"]
+description = "A sphere for the terminal that ripples when your coding agents work"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+authors = [{ name = "Koki Shibata" }]
+
+[project.urls]
+Homepage = "https://github.com/koshibatRL/agent-orb"
+
+[project.scripts]
+agent-orb = "agent_orb:main"
+
+[tool.hatch.version]
+path = "agent-orb"
+
+# the program is one file; as a module it needs a name Python can import
+[tool.hatch.build.targets.wheel]
+bypass-selection = true
+[tool.hatch.build.targets.wheel.force-include]
+"agent-orb" = "agent_orb.py"
+
+[tool.hatch.build.targets.sdist]
+include = ["agent-orb", "tests", "README.md", "LICENSE"]

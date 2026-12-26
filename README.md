@@ -1,139 +1,74 @@
 <p align="center">
-  <br>
-  <br>
-  <code>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;Xx&nbsp;x&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<br>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;==+=++;+;;=+++==&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<br>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;=+;:;:·::··:···::+;;;x&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<br>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;;:·:··::·············::;+==&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<br>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;;::::::::·········:::···::·==+==&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<br>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;:::··::+:::·····.···:·······:·;+;+xX&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<br>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;:·······:·:·+·+·::····:+;:+:···x;&nbsp;;+xx&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<br>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;::···:::::····::::··:::;;;::······:=+Xx&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<br>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;:::·:::::·····:::··:::;;;++;::·..···:++xx&nbsp;&nbsp;&nbsp;&nbsp;<br>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;;:··:;;;:::···::····::;;;;+++;··...··:;;=x#&nbsp;&nbsp;&nbsp;&nbsp;<br>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;::··:;;;::··········:::::;++;:···.·:··:;=xX&nbsp;&nbsp;&nbsp;&nbsp;<br>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;;:·:;;;::·····..····:::::;;;······;····++=&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<br>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;+;++::::··...·..·········::·.··:······:;+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<br>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;=++;&nbsp;·····..;······;.....·x··.········::+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<br>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;++;::;;·:::;;:::··:;·..x·::····:·:·;::+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<br>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;++;:::::···:··:··.;.·:+:;;···:···::;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<br>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;;;;;:·::··:··:.:;:;:;;:;:·::·::;;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<br>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;+;;;;:·::··::;:;+;+;+::;::;;;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<br>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;=+++;+:::::;++;+:::;::;;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<br>
-  </code>
-  <br>
-  <br>
-  <strong>agent-orb</strong>
-  <br>
-  <em>A living energy sphere for your terminal.</em>
-  <br>
-  <br>
-  <a href="#install"><img src="https://img.shields.io/badge/python-3.8+-333?logo=python&logoColor=white" alt="Python 3.8+"></a>
-  <a href="#install"><img src="https://img.shields.io/badge/dependencies-zero-333" alt="Zero dependencies"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-333" alt="MIT License"></a>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/demo-dark.webp">
+    <img src="assets/demo-light.webp" width="560" alt="A sphere made of characters turning in a terminal. Rings of brighter characters spread from numbered points on it, and a list below says what agents 1, 2 and 3 are doing.">
+  </picture>
 </p>
 
----
+# agent-orb
 
-Real-time ASCII 3D sphere rendered in your terminal. Monitors AI agent processes running inside tmux and changes its behavior based on activity — calm when idle, turbulent when your agents are working hard.
-
-Built with zero dependencies. Pure Python. Pure math.
-
-## Demo
-
-```
-              ·         · ;
-          .  :;:;;==+==x==+;:.
-         ·· ;=+;:·· ·····:;++xx
-        .  :;:··· ·  ·  ····:;+=x
-       .· ::···  · ·   ·  ···::+=xX.
-       ·····:··  · · · ·  · ····;+xXx
-       · ····:;:··:·:··:···:;····:;+xx
-      ·····::;+;;:::::::::;;++;::···:=xX
-      ····:;;++;;::::::::;;++++;;:····;=X%
-      ····:;+++;;::::::::;;++++;;:····;=x%
-      ·····:;+++;;::::::;;+++;+;::····;=x
-       ·····::;+;;::::::;;++;;::·····:+=x
-       · ····::;;:·:;::·:;:;::··:···:;=x
-        ·· ··::·:· :;··· ···::··  ···;+=X
-         · · ::··  ·::·    ···: · ·:;+=.
-          ·  ·;::·· ·;:·· ····:··::;+x
-              :;;::··:::·····:::;;+x·
-                =+;;;;:::::::;;;+.
-                   x=+++;;;;++x
-                             +
-
-    CLAUDE TODAY  msgs:742  tools:318
-    CPU [###-------]  28.4%  MEM [######----] 61.2%  UP 02:14:37
-    PANES: 4  AGENTS: 1  STATUS: ACTIVE  14:32:08
-```
-
-## Features
-
-- **3D fluid sphere** — Rotating ASCII sphere with organic surface deformation, rendered with a z-buffer and multi-octave 3D noise
-- **Agent-aware** — Detects Claude / Codex processes in tmux panes by walking the process tree
-- **System dashboard** — CPU, memory, uptime, and Claude Code daily usage (messages & tool calls parsed from session logs)
-- **True-color** — Green gradient shading via 24-bit ANSI escapes (falls back gracefully on unsupported terminals)
-- **Lightweight** — ~20ms render per frame at 8 FPS. No flickering. Background thread for stats collection
-- **Zero dependencies** — Pure Python 3. No pip install needed
-
-## How it reacts
-
-| Agents detected | State | Visual |
-|:-:|:-:|:--|
-| 0 | `DORMANT` | Slow rotation, calm surface |
-| 1 | `ACTIVE` | Moderate speed, gentle pulse |
-| 2 | `ENGAGED` | Fast rotation, turbulent surface, staccato jitter |
-| 3+ | `FULL POWER` | Maximum intensity |
-
-## Install
+A sphere for the terminal that ripples when your coding agents work. It follows Claude Code and Codex.
 
 ```bash
-git clone https://github.com/koshibatRL/agent-orb.git
-cd agent-orb
+curl -fsSL https://raw.githubusercontent.com/koshibatRL/agent-orb/main/agent-orb -o agent-orb
 chmod +x agent-orb
-
-# Option A: symlink into PATH
-ln -s "$(pwd)/agent-orb" /usr/local/bin/agent-orb
-
-# Option B: copy
-cp agent-orb ~/bin/
+./agent-orb --demo
 ```
 
-## Usage
+It is one Python file with no dependencies, for Python 3.9 or later on macOS and Linux. With uv, `uvx --from git+https://github.com/koshibatRL/agent-orb agent-orb` runs it without installing anything.
 
-```bash
-agent-orb        # run it
-# Ctrl+C to exit
-```
+## Reading the sphere
 
-Works best in a dedicated tmux pane alongside your AI agents:
+Each agent has a numbered spot. When it calls a tool, a drop lands there and a ring runs outwards. Reading a file makes a small ring, editing one a larger ring, and your own prompts make the largest. A call that fails leaves a dent. The rings cross to the far side and close up at the opposite point, so work on the back of the sphere reaches you too.
 
-```bash
-tmux split-window -h 'agent-orb'
-```
+When an agent finishes its turn or asks a question, the sphere stops turning, brings that agent's number round to you and taps on it. An agent that has finished leaves the sphere after ten minutes without an answer.
 
-## Requirements
+The color is the day's output. The sphere is coated with 300 nm of silicon nitride, and every 1,000 output tokens etch away one nanometer. At zero you get a new wafer, and at midnight too.
 
-| Requirement | Notes |
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/film-dark.webp">
+    <img src="assets/film-light.webp" width="100%" alt="Seven spheres with film from 300 nm down to 0 nm: green and brown, teal, violet and orange, olive, blue, brown and purple, and grey.">
+  </picture>
+</p>
+
+The hues are computed from the interference of light reflected at the top and the bottom of the film, the way a wafer color chart comes about. Only the hue is physical. Brightness follows the shading, and pale colors are strengthened so the characters stay readable.
+
+## Using it
+
+| Command | What it does |
 |:--|:--|
-| Python 3.8+ | No external packages |
-| True-color terminal | iTerm2, Kitty, Alacritty, WezTerm, Ghostty |
-| tmux | For agent detection. Runs without it (stays DORMANT) |
+| `agent-orb` | follow the agents running now |
+| `agent-orb --replay` | play today back in one minute, silences cut short; also `yesterday` or a date |
+| `agent-orb --demo` | made-up agents |
+| `agent-orb --once` | print a single frame |
+| `agent-orb --green` | the green of the first version |
 
-## Under the hood
+While it runs, click the sphere to drop something on it and scroll to spin it. `p` switches the palette, `r` replays today, `d` starts the demo, `?` shows the keys and `q` quits.
 
-The sphere is rendered using the same technique as [`donut.c`](https://www.a1k0n.net/2011/07/20/donut-math.html) — parametric surface sampling with orthographic projection and a z-buffer. On top of that:
+It reads the background color of the terminal and adapts to light and dark. Without true color it uses 256 colors, and it respects `NO_COLOR`.
 
-- **4-layer 3D noise** for organic surface texture (large blobs → fine swirls)
-- **Radius distortion** from noise values — the silhouette deforms like fluid
-- **Character aspect ratio correction** (2.2:1) for proper circular shape
-- **Fast sin/cos LUT** (4096 entries) — no `math.sin()` in the hot loop
-- **Pre-computed color LUT** (256 entries) — no f-string allocation per pixel
-- **Wall-clock animation timing** — consistent speed regardless of frame drops
-- **Background stats thread** — subprocess calls never block the render loop
+## How it works
 
-## License
+**The waves** are sums of 41 Legendre polynomials, the round modes of a sphere. A wave depends only on the angle from where the drop fell, so one table serves every drop. Wavefronts are drawn with `-`, `/`, `|` and `\`, whichever runs along the ring.
 
-MIT
+**The sphere** turns about a fixed axis, so everything that depends on a cell's position is computed once per window size. Turning is an offset into a table of the surface, and a drop costs one dot product and two lookups per cell. A frame of 100 by 46 characters takes 1.4 ms on an M2 Pro when nothing happens and 7 ms with 14 rings at once, the most it keeps.
+
+**The agents** are followed through the session logs that Claude Code and Codex write under `~/.claude` and `~/.codex`. agent-orb only reads them. It opens no network connection and writes no files.
+
+## Limits
+
+- Neither log format is documented, so an update to either tool can break this. Lines it does not understand are skipped.
+- Claude Code does not log that it is waiting for a permission. Until you answer, the agent shows the tool it wants to run.
+- Codex support follows the format in its source code and is tested against made-up logs only.
+
+## Development
+
+```bash
+python3 -m unittest discover tests
+python3 assets/record.py    # makes the pictures above; needs Pillow and macOS
+```
+
+MIT license.
+
+<!-- 最終更新: 2026-12-26 -->

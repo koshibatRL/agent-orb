@@ -1,492 +1,1273 @@
 #!/usr/bin/env python3
+"""agent-orb: a sphere for the terminal that ripples when your coding agents work.
+
+The sphere is coated with a thin film. Every tool call an agent makes lands on it as a drop,
+and every thousand tokens written today etch away a nanometre, which changes its colour.
+When an agent is waiting for you, the sphere turns to show you which one.
+
+One file, standard library only. Nothing leaves your machine: agent-orb reads the session logs
+that Claude Code and Codex already keep on disk, and writes nothing.
 """
-agent-orb - Entity-inspired terminal visualization
-Modes: orb (3D energy sphere) / face (AI face)
-"""
+from __future__ import annotations
 
-import math, sys, time, subprocess, shutil, random, json, os, threading
+import argparse
+import cmath
+import heapq
+import json
+import math
+import os
+import queue
+import random
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+from datetime import datetime, timezone
+from typing import Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
-SHADE = " .·:;+=xX#%@$"
-SHADE_N = len(SHADE) - 1
-AURA = " .·:;*"
-AURA_N = len(AURA) - 1
+try:
+    import fcntl
+    import termios
+    import tty
+except ImportError:
+    sys.exit("agent-orb needs a Unix terminal (macOS or Linux).")
 
-PI = math.pi
-TAU = PI * 2
-CHAR_ASPECT = 2.2
+__version__ = "2.0.0"
 
-_N = 4096
-_S = [math.sin(i * TAU / _N) for i in range(_N)]
-_C = [math.cos(i * TAU / _N) for i in range(_N)]
-def fsin(x): return _S[int(x % TAU * 651.8986) % _N]
-def fcos(x): return _C[int(x % TAU * 651.8986) % _N]
+TAU = 2 * math.pi
+Vec = Tuple[float, float, float]
+Site = Tuple[float, float]           # latitude, longitude on the sphere
 
-def noise(x, y, z):
-    return (fsin(x*1.3+y*3.2+z*0.7)*0.30 +
-            fsin(x*2.5-y*1.1+z*1.9)*0.25 +
-            fsin(x*0.6+y*2.8-z*2.1)*0.20 +
-            fsin(x*4.0-y*0.5+z*3.2)*0.15 +
-            fsin(x*6.1+y*5.3-z*2.7)*0.10)
 
-_SPHERE_COL = [f'\x1b[38;2;{int((i/255)**2*55)};{int(25+i*230/255)};{int(i*18/255)}m'
-               for i in range(256)]
-_AURA_COL = [f'\x1b[38;2;0;{int(20+i*100/255)};{int(i*55/255)}m'
-             for i in range(256)]
+# ── Film ──────────────────────────────────────────────────────────────────────────────────────
+# Silicon nitride on silicon. Light reflects from the top and the bottom of the film, the two
+# reflections interfere, and the thickness decides which colour survives.
 
-# ─── Background stats collector ───
-_st = {'panes': 0, 'active': 0, 'cpu': 0.0, 'mem': 0.0, 'msgs': 0, 'tools': 0}
+FILM_INDEX = 2.02                    # refractive index of Si3N4
+FILM_START = 300                     # nm on a fresh wafer
+FILM_MAX = 480                       # nm covered by the colour table
+FILM_STEP = 6                        # nm per table entry
+TOKENS_PER_NM = 1000                 # output tokens that etch away one nanometre
+INKS = 12                            # brightness steps
 
-def _collect_stats():
-    while True:
+
+def film_tint(nm: float) -> Tuple[float, float]:
+    """Oklab a/L and b/L of daylight reflected by `nm` of film. Lightness is dropped."""
+    def lobe(lam: float, mid: float, lo: float, hi: float) -> float:
+        return math.exp(-0.5 * ((lam - mid) / (lo if lam < mid else hi)) ** 2)
+
+    r1 = (1 - FILM_INDEX) / (1 + FILM_INDEX)
+    xyz, white = [0.0] * 3, [0.0] * 3
+    for lam in range(390, 731, 10):
+        silicon = 3.44 + 0.23 / ((lam / 1000) ** 2 - 0.085)
+        r2 = (FILM_INDEX - silicon) / (FILM_INDEX + silicon)
+        turn = cmath.exp(-4j * math.pi * FILM_INDEX * nm / lam)
+        reflected = abs((r1 + r2 * turn) / (1 + r1 * r2 * turn)) ** 2
+        # CIE 1931 colour matching, multi-lobe fit from Wyman, Sloan and Shirley (2013)
+        eye = (1.056 * lobe(lam, 599.8, 37.9, 31.0) + .362 * lobe(lam, 442.0, 16.0, 26.7)
+               - .065 * lobe(lam, 501.1, 20.4, 26.2),
+               .821 * lobe(lam, 568.8, 46.9, 40.5) + .286 * lobe(lam, 530.9, 16.3, 31.1),
+               1.217 * lobe(lam, 437.0, 11.8, 36.0) + .681 * lobe(lam, 459.0, 26.0, 13.8))
+        for i in range(3):
+            xyz[i] += eye[i] * reflected
+            white[i] += eye[i]
+    x, y, z = (v / w * d for v, w, d in zip(xyz, white, (.9505, 1.0, 1.089)))
+    l, m, s = (c ** (1 / 3) for c in (.8189330101 * x + .3618667424 * y - .1288597137 * z,
+                                      .0329845436 * x + .9293118715 * y + .0361456387 * z,
+                                      .0482003018 * x + .2643662691 * y + .6338517070 * z))
+    light = .2104542553 * l + .7936177850 * m - .0040720468 * s
+    return ((1.9779984951 * l - 2.4285922050 * m + .4505937099 * s) / light,
+            (.0259040371 * l + .7827717662 * m - .8086757660 * s) / light)
+
+
+def oklab_to_rgb(light: float, a: float, b: float) -> Tuple[int, int, int]:
+    l = (light + .3963377774 * a + .2158037573 * b) ** 3
+    m = (light - .1055613458 * a - .0638541728 * b) ** 3
+    s = (light - .0894841775 * a - 1.2914855480 * b) ** 3
+
+    def encode(c: float) -> int:
+        c = min(1.0, max(0.0, c))
+        return round(255 * (12.92 * c if c <= .0031308 else 1.055 * c ** (1 / 2.4) - .055))
+    return (encode(4.0767416621 * l - 3.3077115913 * m + .2309699292 * s),
+            encode(-1.2684380046 * l + 2.6097574011 * m - .3413193965 * s),
+            encode(-.0041960863 * l - .7034186147 * m + 1.7076147010 * s))
+
+
+def sgr(rgb: Tuple[int, int, int], depth: int) -> str:
+    """Foreground colour escape for a terminal with `depth` colours (0 for none)."""
+    if depth == 0:
+        return ""
+    if depth == 256:
+        steps = (0, 95, 135, 175, 215, 255)
+        r, g, b = (min(range(6), key=lambda k: abs(steps[k] - c)) for c in rgb)
+        return "\x1b[38;5;%dm" % (16 + 36 * r + 6 * g + b)
+    return "\x1b[38;2;%d;%d;%dm" % rgb
+
+
+def film_palette(dark: bool = True, depth: int = 1 << 24, green: bool = False) -> List[List[str]]:
+    """palette[thickness // FILM_STEP][brightness], as colour escapes.
+
+    Hue is what the physics gives. Lightness follows the shading instead, and weak colours are
+    strengthened, so that characters stay readable at every thickness.
+    """
+    lo, hi, most = (.42, .94, .155) if dark else (.62, .34, .15)
+    table = []
+    for nm in range(0, FILM_MAX, FILM_STEP):
+        a, b = (-.17, .13) if green else film_tint(nm)
+        size = math.hypot(a, b)
+        row = []
+        for k in range(INKS):
+            u = k / (INKS - 1)
+            light = lo + (hi - lo) * u
+            cap = most * (1 - .55 * max(0.0, u - .6) / .4) if dark else most
+            chroma = min(cap, math.sqrt(size * light * cap)) / max(size, 1e-6)
+            row.append(sgr(oklab_to_rgb(light, a * chroma, b * chroma), depth))
+        table.append(row)
+    return table
+
+
+# ── Waves ─────────────────────────────────────────────────────────────────────────────────────
+
+class Wave:
+    """What happens to the film after a drop lands, as a sum of Legendre polynomials.
+
+    Those are the round modes of a sphere, each swinging at its own frequency. The plain wave
+    equation gives sqrt(l(l + 1)) for mode l. This uses l + 1/2, less than 1% away from l = 4 on,
+    because then the ring stays sharp: it crosses to the far side and closes up at the opposite
+    point, so a drop you cannot see arrives on the near side as a shrinking circle.
+
+    Everything depends only on the angle from the point of impact, so one table indexed by the
+    cosine of that angle serves every drop.
+    """
+    SIZE = 640                       # table entries over cos(angle) = -1 .. 1
+    LIFE = 5.2                       # seconds until a drop has faded
+    RATE = 30                        # table rows per second
+    SPEED = 1.55                     # radians per second
+    WIDTH = .085                     # radius of a fresh drop, radians
+    MODES = 42
+    DAMPING = .62
+
+    def __init__(self) -> None:
+        self.half = (self.SIZE - 1) / 2
+        gain = [(2 * l + 1) * math.exp(-.5 * l * (l + 1) * self.WIDTH ** 2) for l in range(self.MODES)]
+        gain[0] = 0.0                # a drop moves film around but adds none
+        total = sum(gain)
+        self.gain = [g / total for g in gain]
+        self.legendre: List[List[float]] = []
+        self.slope: List[List[float]] = []
+        for k in range(self.SIZE):
+            x = k / self.half - 1
+            p, d = [1.0, x], [0.0, 1.0]
+            for l in range(2, self.MODES):
+                p.append(((2 * l - 1) * x * p[-1] - (l - 1) * p[-2]) / l)
+                d.append(l * p[l - 1] + x * d[-1])
+            self.legendre.append(p)
+            self.slope.append(d)
+        self.rows: Dict[int, Tuple[List[float], List[float]]] = {}
+
+    def at(self, age: float) -> Tuple[List[float], List[float]]:
+        """Height and its derivative over cos(angle), `age` seconds after impact."""
+        k = int(age * self.RATE)
+        row = self.rows.get(k)
+        if row is None:              # about 4 ms, once per row
+            t = k / self.RATE
+            env = (math.exp(-self.DAMPING * t) * min(1.0, .35 + t / .12)
+                   * max(0.0, min(1.0, (self.LIFE - t) / .8)))
+            now = [g * env * math.exp(-.0007 * l * l * t) * math.cos((l + .5) * self.SPEED * t)
+                   for l, g in enumerate(self.gain)]
+            row = self.rows[k] = ([sum(map(float.__mul__, now, p)) for p in self.legendre],
+                                  [sum(map(float.__mul__, now, d)) for d in self.slope])
+        return row
+
+
+# ── Sphere ────────────────────────────────────────────────────────────────────────────────────
+
+def dot(a: Vec, b: Vec) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def cross(a: Vec, b: Vec) -> Vec:
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def unit(a: Vec) -> Vec:
+    n = math.sqrt(dot(a, a)) or 1.0
+    return (a[0] / n, a[1] / n, a[2] / n)
+
+
+# View space: x right, y up, z towards you. The axis leans like a globe on its stand.
+LIGHT = unit((-.52, .58, .62))
+AXIS = unit((-.227, .912, .342))
+SIDE = unit(cross(AXIS, (0.0, 0.0, 1.0)))
+FRONT = unit(cross(SIDE, AXIS))      # longitude 0, the meridian facing you
+SIDE = cross(AXIS, FRONT)
+
+RAMP = " .:~+*xo%#&@"                # by ink coverage, measured over four monospace fonts
+STROKES = "-/|\\"                    # a wavefront is drawn with the stroke that runs along it
+
+
+def to_view(site: Site, spin: float) -> Vec:
+    lat, lon = site
+    c, s, z = math.cos(lat) * math.cos(lon + spin), math.cos(lat) * math.sin(lon + spin), math.sin(lat)
+    return (c * FRONT[0] + s * SIDE[0] + z * AXIS[0],
+            c * FRONT[1] + s * SIDE[1] + z * AXIS[1],
+            c * FRONT[2] + s * SIDE[2] + z * AXIS[2])
+
+
+def to_site(n: Vec, spin: float) -> Site:
+    return (math.asin(max(-1.0, min(1.0, dot(n, AXIS)))),
+            math.atan2(dot(n, SIDE), dot(n, FRONT)) - spin)
+
+
+class Relief:
+    """Slow hills in the film: height, plus slope to the east and to the north."""
+    W, H = 256, 128
+
+    def __init__(self, seed: int = 7) -> None:
+        rng = random.Random(seed)
+        waves = []
+        for scale, gain, count in ((1.6, 1.0, 5), (3.1, .55, 6), (6.2, .22, 6)):
+            for _ in range(count):
+                k = unit((rng.gauss(0, 1), rng.gauss(0, 1), rng.gauss(0, 1)))
+                waves.append((k[0] * scale, k[1] * scale, k[2] * scale, rng.random() * TAU, gain))
+        w, h, step = self.W, self.H, TAU / self.W
+        height = []
+        for j in range(h):
+            lat = (j + .5) / h * math.pi - math.pi / 2
+            z, r = math.sin(lat), math.cos(lat)
+            for i in range(w):
+                x, y = r * math.cos(i * step), r * math.sin(i * step)
+                height.append(sum(g * math.sin(a * x + b * y + c * z + p) for a, b, c, p, g in waves))
+        peak = max(map(abs, height))
+        self.height = [v / peak for v in height]
+        self.east, self.north = [], []
+        for j in range(h):
+            r = max(.2, math.cos((j + .5) / h * math.pi - math.pi / 2))
+            here, above, below = j * w, min(h - 1, j + 1) * w, max(0, j - 1) * w
+            for i in range(w):
+                self.east.append((self.height[here + (i + 1) % w] - self.height[here + (i - 1) % w]) / (2 * step * r))
+                self.north.append((self.height[above + i] - self.height[below + i]) / (2 * step))
+
+
+class Drop(NamedTuple):
+    site: Site
+    born: float
+    weight: float                    # negative for a dent
+
+
+class Orb:
+    """Draws the sphere into a grid of characters.
+
+    The sphere only ever turns about its own axis, so everything that depends on where a cell
+    sits is worked out once per window size. Turning is then an offset into the relief table,
+    and each drop costs one dot product and two lookups per cell.
+    """
+    RELIEF = .16                     # how strongly the hills catch the light
+    UNEVEN = 120.0                   # nm between thick and thin film
+    SWING = 260.0                    # nm a drop moves the film
+    CREST = 3.4                      # brightness of a wavefront
+    TILT = .9                        # how strongly a wavefront catches the light
+    EDGE = .0009                     # steepness above which a wavefront is drawn as strokes
+
+    def __init__(self, cols: int, rows: int, relief: Relief, wave: Wave, aspect: float = 2.0) -> None:
+        self.cols, self.rows, self.aspect = cols, rows, aspect
+        self.relief, self.wave = relief, wave
+        self.radius = max(1.0, min(rows / 2 - .5, (cols / 2 - 1) / aspect))
+        self.cell: List[int] = []
+        self.normal: List[Vec] = []
+        self.lit: List[float] = []
+        self.near: List[Tuple[int, float]] = []
+        self.far: List[Tuple[int, float]] = []
+        self.east: List[float] = []
+        self.north: List[float] = []
+        self.path: List[float] = []
+        self.rim: List[float] = []
+        for y in range(rows):
+            for x in range(cols):
+                n = self.pick(x, y)
+                if n is None:
+                    continue
+                lat, lon = to_site(n, 0.0)
+                east = unit(cross(AXIS, n))
+                row = min(relief.H - 1, int((lat / math.pi + .5) * relief.H))
+                self.cell.append(y * cols + x)
+                self.normal.append(n)
+                self.lit.append(dot(n, LIGHT))
+                self.near.append((row * relief.W, lon / TAU * relief.W))
+                self.far.append(((relief.H - 1 - row) * relief.W, -lon / TAU * relief.W))
+                self.east.append(dot(east, LIGHT) * self.RELIEF)
+                self.north.append(dot(cross(n, east), LIGHT) * self.RELIEF)
+                # light bends towards the normal inside the film, so its path shortens at the rim
+                self.path.append(math.sqrt(1 - (1 - n[2] ** 2) / FILM_INDEX ** 2) / FILM_STEP)
+                self.rim.append(.10 + .17 * (1 - n[2]) ** 3)
+        self.shade = [d / wave.half for d in self.lit]
+        index = {cell: i for i, cell in enumerate(self.cell)}
+        self.beside = [tuple(index.get(cell + step, i) for step in (-1, 1, -cols, cols))
+                       for i, cell in enumerate(self.cell)]
+
+    def pick(self, x: float, y: float) -> Optional[Vec]:
+        """The surface normal under a character cell, or None outside the sphere."""
+        px = (x + .5 - self.cols / 2) / self.aspect / self.radius
+        py = (self.rows / 2 - y - .5) / self.radius
+        r2 = px * px + py * py
+        return (px, py, math.sqrt(1 - r2)) if r2 <= 1 else None
+
+    def project(self, n: Vec) -> Tuple[int, int]:
+        return (int(self.cols / 2 + n[0] * self.radius * self.aspect), int(self.rows / 2 - n[1] * self.radius))
+
+    def draw(self, palette: List[List[str]], film: float, spin: float, drift: float,
+             drops: Iterable[Drop], now: float) -> Tuple[List[str], List[str]]:
+        """Characters and colour escapes, row by row."""
+        w = self.relief.W
+        height, ge, gn = self.relief.height, self.relief.east, self.relief.north
+        a, b = (-spin / TAU * w) % w, ((spin + drift) / TAU * w) % w
+        # two copies of the relief slide over each other, so the hills change as they turn
+        ka = [row + int(i + a) % w for row, i in self.near]
+        kb = [row + int(i + b) % w for row, i in self.far]
+        lit = [d - (ge[i] - ge[j]) * e - (gn[i] - gn[j]) * n
+               for d, i, j, e, n in zip(self.lit, ka, kb, self.east, self.north)]
+        half_uneven = self.UNEVEN / 2 * min(1.0, .35 + film / 150)
+        nm = [film + half_uneven * (height[i] + height[j]) for i, j in zip(ka, kb)]
+        crest = [0.0] * len(nm)
+        half = self.wave.half
+        for drop in drops:
+            age = now - drop.born
+            if not 0 <= age < self.wave.LIFE:
+                continue
+            v = to_view(drop.site, spin)
+            rise, slope = self.wave.at(age)
+            rise = [drop.weight * r for r in rise]
+            slope = [drop.weight * self.TILT * s for s in slope]
+            sx, sy, sz = v[0] * half, v[1] * half, v[2] * half
+            glow, middle = dot(v, LIGHT), half + .5
+            cos = [sx * x + sy * y + sz * z for x, y, z in self.normal]
+            k = [int(c + middle) for c in cos]
+            crest = [u + rise[i] for u, i in zip(crest, k)]
+            lit = [l - slope[i] * (glow - c * d) for l, i, c, d in zip(lit, k, cos, self.shade)]
+
+        chars, tints = [" "] * (self.cols * self.rows), [""] * (self.cols * self.rows)
+        top, last, inks, swing, bright = len(RAMP) - 1, len(palette) - 1, INKS - 1, self.SWING, self.CREST
+        for i, (cell, l, d, p, r, u) in enumerate(zip(self.cell, lit, nm, self.path, self.rim, crest)):
+            if l < 0:
+                l = 0.0
+            ink = r + .44 * l + .16 * l ** 10 + bright * u
+            ink = 1.0 if ink > 1 else ink if ink > .05 else .05
+            chars[cell] = RAMP[int(ink * top + .5)]
+            if u > .02 and ink < .62:
+                west, east, up, down = self.beside[i]
+                x, y = (crest[east] - crest[west]) * self.aspect, crest[up] - crest[down]
+                if x * x + y * y > self.EDGE:
+                    chars[cell] = STROKES[int(math.atan2(x, y) / math.pi * 4 + 8.5) % 4]
+            t = int((d + swing * u) * p)
+            tints[cell] = palette[0 if t < 0 else t if t < last else last][int(ink * inks)]
+        return chars, tints
+
+
+# ── Reading the agents' logs ──────────────────────────────────────────────────────────────────
+
+class Event(NamedTuple):
+    at: float                        # unix time
+    kind: str                        # prompt, call, done, say, end, tokens
+    agent: str
+    cwd: str = ""
+    tool: str = ""
+    ref: str = ""                    # pairs a call with its result
+    tokens: int = 0
+    ok: bool = True
+    parent: str = ""                 # set for subagents
+
+
+def parse_time(stamp: str) -> float:
+    """ISO 8601 in UTC, as both tools write it."""
+    whole = datetime.fromisoformat(stamp[:19]).replace(tzinfo=timezone.utc).timestamp()
+    digits = re.match(r"\.(\d+)", stamp[19:])
+    return whole + (float("0." + digits.group(1)) if digits else 0.0)
+
+
+class ClaudeLog:
+    """One Claude Code transcript: ~/.claude/projects/<project>/<session>.jsonl"""
+
+    def __init__(self, path: str, billed: Dict[str, int]) -> None:
+        self.agent = os.path.basename(path)[:-len(".jsonl")]
+        self.billed = billed         # message id -> tokens counted; ids repeat within and across files
+        self.parent = ""
+        parts = path.split(os.sep)
+        if "subagents" in parts:
+            self.parent = parts[parts.index("subagents") - 1]
+
+    def parse(self, record: dict) -> Iterator[Event]:
+        kind, message = record.get("type"), record.get("message")
+        if kind not in ("assistant", "user") or not isinstance(message, dict):
+            return
+        base = Event(parse_time(record["timestamp"]), "say", self.agent, record.get("cwd") or "", parent=self.parent)
+        content = message.get("content")
+        blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+        if kind == "assistant":
+            # one message is logged as several lines that repeat its id and its usage
+            ident, used = message.get("id") or "", (message.get("usage") or {}).get("output_tokens") or 0
+            fresh = used - self.billed.get(ident, 0)
+            if fresh > 0:
+                yield base._replace(kind="tokens", tokens=fresh, ref="" if ident in self.billed else ident)
+                self.billed[ident] = used
+            calls = [b for b in blocks if b.get("type") == "tool_use"]
+            for b in calls:
+                yield base._replace(kind="call", tool=str(b.get("name", "")), ref=str(b.get("id", "")))
+            if message.get("stop_reason") in ("end_turn", "stop_sequence"):
+                yield base._replace(kind="end")
+            elif any(b.get("name") == "SubagentHandback" for b in calls):
+                yield base._replace(kind="end")        # how a subagent reports back and stops
+            elif not calls:
+                yield base
+            return
+        results = [b for b in blocks if b.get("type") == "tool_result"]
+        for b in results:
+            yield base._replace(kind="done", ref=str(b.get("tool_use_id", "")), ok=not b.get("is_error"))
+        if not results and not record.get("isMeta"):
+            text = content if isinstance(content, str) else "".join(str(b.get("text", "")) for b in blocks)
+            yield base._replace(kind="end" if text.startswith("[Request interrupted") else "prompt")
+
+
+class CodexLog:
+    """One Codex rollout: ~/.codex/sessions/<year>/<month>/<day>/rollout-<time>-<id>.jsonl"""
+
+    def __init__(self, path: str, _billed: Dict[str, int]) -> None:
+        self.agent = os.path.basename(path)[:-len(".jsonl")]
+        self.cwd = ""
+        self.billed = 0
+
+    def parse(self, record: dict) -> Iterator[Event]:
+        body = record.get("payload")
+        if not isinstance(body, dict):
+            return
+        kind, what = record.get("type"), str(body.get("type", ""))
+        if kind in ("session_meta", "turn_context"):
+            self.cwd = body.get("cwd") or self.cwd
+            return
+        base = Event(parse_time(record["timestamp"]), "say", self.agent, self.cwd, ref=str(body.get("call_id") or ""))
+        if kind == "response_item":
+            if what.endswith("_call"):
+                yield base._replace(kind="call", tool=str(body.get("name") or what[:-len("_call")]))
+            elif what.endswith("_call_output"):
+                yield base._replace(kind="done")
+            elif what == "reasoning" or (what == "message" and body.get("role") == "assistant"):
+                yield base
+        elif kind == "event_msg":
+            if what == "user_message":
+                yield base._replace(kind="prompt")
+            elif what in ("task_complete", "turn_complete", "turn_aborted"):
+                yield base._replace(kind="end")
+            elif what == "token_count":
+                total = ((body.get("info") or {}).get("total_token_usage") or {}).get("output_tokens") or 0
+                if total > self.billed:
+                    yield base._replace(kind="tokens", tokens=total - self.billed, ref=str(total))
+                    self.billed = total
+
+
+class Tail:
+    """Reads what was appended to a log since last time, whole lines only."""
+
+    def __init__(self, path: str, log) -> None:
+        self.path, self.log, self.offset = path, log, 0
+
+    def read(self) -> Iterator[Event]:
         try:
-            r = subprocess.run(['tmux','list-panes','-a','-F','#{pane_pid}'],
-                              capture_output=True, text=True, timeout=2)
-            if r.returncode == 0:
-                pids = set(r.stdout.strip().split('\n'))
-                _st['panes'] = len(pids)
-                ar = subprocess.run(['pgrep','-a','claude|codex'],
-                                   capture_output=True, text=True, timeout=2)
-                count = 0
-                if ar.returncode == 0:
-                    for line in ar.stdout.strip().split('\n'):
-                        if not line: continue
-                        cpid = line.split(None,1)[0]
-                        for _ in range(15):
-                            if cpid in pids: count += 1; break
-                            try:
-                                p = subprocess.run(['ps','-o','ppid=','-p',cpid],
-                                                  capture_output=True, text=True, timeout=1)
-                                cpid = p.stdout.strip()
-                                if not cpid or cpid in ('0','1'): break
-                            except: break
-                _st['active'] = count
-        except: pass
-        try:
-            cores = int(subprocess.run(['sysctl','-n','hw.ncpu'],
-                       capture_output=True, text=True, timeout=1).stdout.strip())
-            r = subprocess.run(['ps', '-A', '-o', '%cpu'],
-                              capture_output=True, text=True, timeout=2)
-            raw = sum(float(x) for x in r.stdout.strip().split('\n')[1:] if x.strip())
-            _st['cpu'] = raw / cores
-        except: pass
-        try:
-            r = subprocess.run(['vm_stat'], capture_output=True, text=True, timeout=2)
-            pf = pa = ps = pw = 0
-            for line in r.stdout.split('\n'):
-                if 'free' in line: pf = int(''.join(c for c in line.split(':')[1] if c.isdigit()))
-                elif 'active' in line and 'inactive' not in line: pa = int(''.join(c for c in line.split(':')[1] if c.isdigit()))
-                elif 'speculative' in line: ps = int(''.join(c for c in line.split(':')[1] if c.isdigit()))
-                elif 'wired' in line and 'purgeable' not in line: pw = int(''.join(c for c in line.split(':')[1] if c.isdigit()))
-            total = pf + pa + ps + pw
-            if total > 0: _st['mem'] = (pa + pw) / total * 100
-        except: pass
-        try:
-            today = time.strftime('%Y-%m-%d')
-            t_msgs = 0; t_tools = 0
-            pdir = os.path.expanduser('~/.claude/projects/')
-            for root, dirs, files in os.walk(pdir):
-                if 'subagents' in root: continue
-                for fn in files:
-                    if not fn.endswith('.jsonl'): continue
-                    fp = os.path.join(root, fn)
+            size = os.stat(self.path).st_size
+            if size < self.offset:   # rewritten from the start
+                self.offset = 0
+            if size == self.offset:
+                return
+            with open(self.path, "rb") as f:
+                f.seek(self.offset)
+                for line in f:
+                    if not line.endswith(b"\n"):
+                        break        # still being written
+                    self.offset += len(line)
                     try:
-                        mdate = time.strftime('%Y-%m-%d',
-                            time.localtime(os.path.getmtime(fp)))
-                        if mdate != today: continue
-                        with open(fp) as fh:
-                            for line in fh:
-                                line = line.strip()
-                                if not line or '"assistant"' not in line: continue
-                                try: d = json.loads(line)
-                                except: continue
-                                if d.get('type') != 'assistant': continue
-                                t_msgs += 1
-                                for blk in d.get('message',{}).get('content',[]):
-                                    if isinstance(blk, dict) and blk.get('type') == 'tool_use':
-                                        t_tools += 1
-                    except: pass
-            _st['msgs'] = t_msgs; _st['tools'] = t_tools
-        except: pass
-        time.sleep(5)
+                        record = json.loads(line)
+                        events = list(self.log.parse(record)) if isinstance(record, dict) else []
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        continue     # neither format is documented; skip what we do not know
+                    yield from events
+        except OSError:
+            return
 
-# ─── Shared: aura + output builder ───
-def _render_aura(cbuf, colbuf, w, h, cx, cy, radius_rows, R, t, aura_intensity):
-    for y in range(h):
-        dy = (y - cy)
-        for x in range(w):
-            idx = y*w + x
-            if cbuf[idx] != ' ': continue
-            dx = (x - cx) / CHAR_ASPECT
-            dist = (dx*dx + dy*dy) ** 0.5
-            sphere_edge = radius_rows * R
-            aura_outer = sphere_edge * 1.35
-            if dist > sphere_edge * 0.95 and dist < aura_outer:
-                edge_dist = (dist - sphere_edge*0.95) / (aura_outer - sphere_edge*0.95)
-                fade = (1.0 - edge_dist) ** 2
-                angle = math.atan2(dy, dx)
-                wave = fsin(angle*8 + t*2.0)*0.5 + 0.5
-                wave2 = fsin(angle*13 - t*3.0)*0.5 + 0.5
-                intensity = fade * (0.3 + wave*0.4 + wave2*0.2) * aura_intensity
-                if intensity > 0.05:
-                    cbuf[idx] = AURA[int(min(1.0, intensity) * AURA_N)]
-                    colbuf[idx] = _AURA_COL[int(min(1.0, intensity) * 255)]
 
-def _build_lines(cbuf, colbuf, w, h):
-    RST = '\x1b[0m'
-    lines = []
-    for y in range(h):
-        off = y * w
-        parts = []
-        prev_col = ''
-        for x in range(w):
-            i = off + x
-            col = colbuf[i]
-            if col:
-                if col != prev_col:
-                    parts.append(col)
-                    prev_col = col
-                parts.append(cbuf[i])
-            else:
-                if prev_col:
-                    parts.append(RST)
-                    prev_col = ''
-                parts.append(cbuf[i])
-        if prev_col:
-            parts.append(RST)
-        lines.append(''.join(parts))
-    return lines
+class Watcher:
+    """Finds the logs in use and follows them."""
 
-# ═══════════════════════════════════════════
-#  Mode 1: Orb (energy sphere)
-# ═══════════════════════════════════════════
-def render_orb(w, h, t, active):
-    al = min(active, 3)
-    noise_speed = 0.25 + al * 0.25
-    rot_speed = 0.45 + al * 0.25
-    distortion = 0.22 + al * 0.10
-    pulse_speed = 0.3 + al * 0.3
-    pulse_amp = 0.015 + al * 0.01
-    aura_intensity = 0.3 + al * 0.2
+    def __init__(self, since: float) -> None:
+        self.since = since
+        home = os.path.expanduser("~")
+        self.roots = [(os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(home, ".claude"), "projects"), ClaudeLog),
+                      (os.path.join(os.environ.get("CODEX_HOME") or os.path.join(home, ".codex"), "sessions"), CodexLog)]
+        self.tails: Dict[str, Tail] = {}
+        self.billed: Dict[str, int] = {}
 
-    tj = t
-    if al >= 2 and random.random() < 0.08 * al:
-        tj += random.uniform(-0.15, 0.15) * al
+    def discover(self) -> None:
+        for root, kind in self.roots:
+            for folder, _, files in os.walk(root):
+                for name in files:
+                    path = os.path.join(folder, name)
+                    if path in self.tails or not name.endswith(".jsonl"):
+                        continue
+                    try:
+                        if os.stat(path).st_mtime >= self.since:
+                            self.tails[path] = Tail(path, kind(path, self.billed))
+                    except OSError:
+                        pass
 
-    size = w * h
-    zbuf = [-99.0] * size
-    cbuf = list(' ' * size)
-    colbuf = [''] * size
+    def poll(self) -> List[Event]:
+        found = [e for tail in list(self.tails.values()) for e in tail.read() if e.at >= self.since]
+        found.sort(key=lambda e: e.at)
+        return found
 
-    cx = w * 0.5; cy = h * 0.5
-    radius_rows = cy * 0.70
-    breath = fsin(t * pulse_speed) * pulse_amp
-    R = 1.0 + breath
-
-    ry = -t * rot_speed
-    rx = t * rot_speed * 0.35
-    cry, sry = fcos(ry), fsin(ry)
-    crx, srx = fcos(rx), fsin(rx)
-
-    lx = fsin(t * 0.3) * 0.4; ly = 0.5; lz = -0.85
-    ll = (lx*lx + ly*ly + lz*lz) ** 0.5
-    lx /= ll; ly /= ll; lz /= ll
-
-    nt = tj * noise_speed
-    n_theta = max(40, int(radius_rows * 3))
-    n_phi = max(80, int(radius_rows * 6))
-
-    for i in range(n_theta + 1):
-        theta = i * PI / n_theta
-        ct = fcos(theta); st = fsin(theta)
-        for j in range(n_phi):
-            phi = j * TAU / n_phi
-            cp = fcos(phi); sp = fsin(phi)
-            nx0 = st*cp; ny0 = ct; nz0 = st*sp
-
-            blob1 = noise(nx0*2.0+nt*0.3, ny0*2.0+nt*0.2, nz0*2.0-nt*0.15)
-            blob2 = noise(nx0*1.3-nt*0.25, ny0*1.8+nt*0.4, nz0*1.5+nt*0.2)
-            turb = noise(nx0*4.0+nt*0.6, ny0*3.5-nt*0.3, nz0*4.2+nt*0.5)
-            fine = noise(nx0*7.0-nt, ny0*6.5+nt*0.8, nz0*7.2-nt*0.6)
-            pattern = blob1*0.35 + blob2*0.25 + turb*0.25 + fine*0.15
-
-            r = R + pattern * distortion
-            px = nx0*r; py = ny0*r; pz = nz0*r
-            x2 = px*cry - pz*sry; z2 = px*sry + pz*cry
-            y2 = py*crx - z2*srx; z3 = py*srx + z2*crx
-            rnx = nx0*cry - nz0*sry; rnz_ = nx0*sry + nz0*cry
-            rny = ny0*crx - rnz_*srx; rnz = ny0*srx + rnz_*crx
-
-            sx = int(cx + x2*radius_rows*CHAR_ASPECT)
-            sy = int(cy - y2*radius_rows)
-            if 0 <= sx < w and 0 <= sy < h:
-                idx = sy*w + sx
-                if z3 > zbuf[idx]:
-                    zbuf[idx] = z3
-                    diff = rnx*lx + rny*ly + rnz*lz
-                    if diff < 0: diff = 0.0
-                    rim = 1.0 - abs(rnz); rim = rim*rim
-                    tex = abs(pattern)*0.5 + abs(blob1)*0.15
-                    lum = diff*0.30 + rim*0.25 + tex + 0.12
-                    if lum > 1.0: lum = 1.0
-                    cbuf[idx] = SHADE[int(lum * SHADE_N)]
-                    colbuf[idx] = _SPHERE_COL[int(lum * 255)]
-
-    _render_aura(cbuf, colbuf, w, h, cx, cy, radius_rows, R, t, aura_intensity)
-    return _build_lines(cbuf, colbuf, w, h)
-
-# ═══════════════════════════════════════════
-#  Mode 2: Face (AI face on sphere)
-# ═══════════════════════════════════════════
-def render_face(w, h, t, active):
-    al = min(active, 3)
-    aura_intensity = 0.3 + al * 0.2
-
-    size = w * h
-    zbuf = [-99.0] * size
-    cbuf = list(' ' * size)
-    colbuf = [''] * size
-
-    cx = w * 0.5; cy = h * 0.5
-    radius_rows = cy * 0.70
-    R = 1.0
-
-    # Gentle oscillating head turn (not continuous rotation)
-    ry = fsin(t * 0.25) * 0.30
-    rx = fsin(t * 0.18) * 0.08
-    cry, sry = fcos(ry), fsin(ry)
-    crx, srx = fcos(rx), fsin(rx)
-
-    # Light from upper-left
-    lx, ly, lz = -0.3, 0.6, -0.75
-    ll = (lx*lx + ly*ly + lz*lz) ** 0.5
-    lx /= ll; ly /= ll; lz /= ll
-
-    # Blink: quick close every ~4s
-    blink_phase = t % 4.0
-    blink = max(0.0, 1.0 - blink_phase / 0.15) if blink_phase < 0.15 else 0.0
-
-    # Mouth: activity-based speech animation
-    if al >= 1:
-        mouth_open = abs(fsin(t * (1.8 + al * 0.6))) * (0.2 + al * 0.2)
-    else:
-        mouth_open = fsin(t * 0.5) * 0.05 + 0.05  # subtle breathing
-
-    n_theta = max(40, int(radius_rows * 3))
-    n_phi = max(80, int(radius_rows * 6))
-
-    for i in range(n_theta + 1):
-        theta = i * PI / n_theta
-        ct = fcos(theta); st = fsin(theta)
-        for j in range(n_phi):
-            phi = j * TAU / n_phi
-            cp = fcos(phi); sp = fsin(phi)
-            nx0 = st*cp; ny0 = ct; nz0 = st*sp
-
-            # ─── Face deformations (local coords) ───
-            deform = 0.0
-
-            # Head shape: slight vertical elongation + jaw taper
-            deform += ny0 * ny0 * 0.04
-            if ny0 < -0.2:
-                jaw = (-ny0 - 0.2) * 0.8
-                deform -= jaw * nx0 * nx0 * 0.35
-
-            # Front face features (only when facing viewer)
-            if nz0 < -0.3:
-                front = min(1.0, (-nz0 - 0.3) / 0.5)
-
-                # ── Eye sockets ──
-                for ex in (-0.30, 0.30):
-                    ey, ez = 0.15, -0.94
-                    dx = nx0 - ex; dy = ny0 - ey; dz = nz0 - ez
-                    dist_sq = dx*dx + dy*dy*1.8 + dz*dz
-                    if dist_sq < 0.055:
-                        depth = (1.0 - (dist_sq / 0.055)) ** 1.5
-                        deform -= 0.10 * depth * front * (1.0 - blink * 0.85)
-
-                # ── Eyeballs (slight bump inside socket) ──
-                for ex in (-0.30, 0.30):
-                    ey, ez = 0.14, -0.96
-                    dx = nx0 - ex; dy = ny0 - ey; dz = nz0 - ez
-                    dist_sq = dx*dx + dy*dy*2.0 + dz*dz
-                    if dist_sq < 0.015:
-                        deform += 0.04 * (1.0 - dist_sq / 0.015) * front * (1.0 - blink)
-
-                # ── Brow ridge ──
-                if 0.24 < ny0 < 0.38 and abs(nx0) < 0.48:
-                    brow = (1.0 - abs(ny0 - 0.31) / 0.07)
-                    brow *= (1.0 - (nx0 / 0.48) ** 2)
-                    if brow > 0:
-                        deform += 0.05 * brow * front
-
-                # ── Nose bridge + tip ──
-                nose_w = 0.10
-                if abs(nx0) < nose_w and -0.18 < ny0 < 0.12:
-                    profile = 1.0 - abs(nx0) / nose_w
-                    height = max(0, fsin((ny0 + 0.18) / 0.30 * PI))
-                    deform += 0.08 * profile * height * front
-                # Nose tip bump
-                ntip_dx = nx0; ntip_dy = ny0 + 0.16
-                ntip_d = ntip_dx*ntip_dx + ntip_dy*ntip_dy
-                if ntip_d < 0.012:
-                    deform += 0.04 * (1.0 - ntip_d / 0.012) * front
-
-                # ── Nostrils ──
-                for nox in (-0.06, 0.06):
-                    ndx = nx0 - nox; ndy = ny0 + 0.22
-                    if ndx*ndx + ndy*ndy < 0.004:
-                        deform -= 0.03 * front
-
-                # ── Mouth ──
-                mouth_y = -0.32
-                mdx = nx0; mdy = ny0 - mouth_y
-                mw = 0.20; mh = 0.04 + mouth_open * 0.08
-                if abs(mdx) < mw and abs(mdy) < mh:
-                    mx_n = 1.0 - (mdx / mw) ** 2
-                    my_n = 1.0 - (mdy / mh) ** 2
-                    deform -= 0.06 * mx_n * my_n * front * (0.3 + mouth_open)
-                # Lips (slight ridge around mouth)
-                lip_d = abs(abs(mdy) - mh) if abs(mdx) < mw else 99
-                if lip_d < 0.03:
-                    deform += 0.015 * (1.0 - lip_d / 0.03) * front
-
-                # ── Cheekbones ──
-                for cox in (-0.38, 0.38):
-                    cdx = nx0 - cox; cdy = ny0 + 0.02
-                    cd = cdx*cdx + cdy*cdy
-                    if cd < 0.035:
-                        deform += 0.03 * (1.0 - cd / 0.035) * front
-
-                # ── Chin ──
-                if ny0 < -0.42 and abs(nx0) < 0.13:
-                    chin = (1.0 - abs(nx0)/0.13) * min(1.0, (-ny0 - 0.42) / 0.15)
-                    deform += 0.04 * chin * front
-
-                # ── Subtle skin noise ──
-                deform += noise(nx0*8, ny0*8, nz0*8) * 0.008 * front
-
-            r = R + deform
-            px = nx0*r; py = ny0*r; pz = nz0*r
-
-            x2 = px*cry - pz*sry; z2 = px*sry + pz*cry
-            y2 = py*crx - z2*srx; z3 = py*srx + z2*crx
-            rnx = nx0*cry - nz0*sry; rnz_ = nx0*sry + nz0*cry
-            rny = ny0*crx - rnz_*srx; rnz = ny0*srx + rnz_*crx
-
-            sx = int(cx + x2*radius_rows*CHAR_ASPECT)
-            sy = int(cy - y2*radius_rows)
-            if 0 <= sx < w and 0 <= sy < h:
-                idx = sy*w + sx
-                if z3 > zbuf[idx]:
-                    zbuf[idx] = z3
-                    diff = rnx*lx + rny*ly + rnz*lz
-                    if diff < 0: diff = 0.0
-                    rim = 1.0 - abs(rnz); rim = rim*rim
-
-                    # Deformation-based shading: sockets darker, ridges brighter
-                    feat_dark = max(0, -deform * 4.0)
-                    feat_bright = max(0, deform * 2.5)
-
-                    lum = diff*0.35 + rim*0.18 + feat_bright*0.12 - feat_dark*0.08 + 0.15
-                    if lum < 0: lum = 0.0
-                    if lum > 1.0: lum = 1.0
-                    cbuf[idx] = SHADE[int(lum * SHADE_N)]
-                    colbuf[idx] = _SPHERE_COL[int(lum * 255)]
-
-    _render_aura(cbuf, colbuf, w, h, cx, cy, radius_rows, R, t, aura_intensity)
-    return _build_lines(cbuf, colbuf, w, h)
-
-# ═══════════════════════════════════════════
-#  Main loop
-# ═══════════════════════════════════════════
-def main():
-    mode = 'orb'
-    if '--face' in sys.argv:
-        mode = 'face'
-
-    renderer = render_face if mode == 'face' else render_orb
-
-    sys.stdout.write('\x1b[?25l\x1b[2J')
-    sys.stdout.flush()
-    uptime_start = time.monotonic()
-    anim_start = uptime_start
-
-    sth = threading.Thread(target=_collect_stats, daemon=True)
-    sth.start()
-
-    try:
+    def follow(self, out: "queue.SimpleQueue[List[Event]]") -> None:
+        """Runs in a thread: new lines every quarter second, new files every three."""
+        rounds = 0
         while True:
-            t0 = time.monotonic()
-            t = t0 - anim_start
+            if rounds % 12 == 0:
+                self.discover()
+            events = self.poll()
+            if events or rounds == 0:
+                out.put(events)
+            rounds += 1
+            time.sleep(.25)
 
-            active = _st['active']
-            panes = _st['panes']
-            cpu_val = _st['cpu']
-            mem_val = _st['mem']
-            today_msgs = _st['msgs']
-            today_tools = _st['tools']
 
-            uptime_sec = int(t0 - uptime_start)
-            uptime_m, uptime_s = divmod(uptime_sec, 60)
-            uptime_h, uptime_m = divmod(uptime_m, 60)
+# ── What the agents are doing ─────────────────────────────────────────────────────────────────
 
-            ts = shutil.get_terminal_size()
-            tw, thl = ts.columns, ts.lines
-            rw = min(tw, 100)
-            rh = min(thl - 4, 50)
-            if rh < 8: rh = 8
+READS = {"Read", "Grep", "Glob", "LS", "WebFetch", "WebSearch", "ToolSearch", "web_search", "tool_search"}
+WRITES = {"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"}
+SPAWNS = {"Agent", "Task", "Workflow", "spawn_agent"}
+ASKS = {"AskUserQuestion", "ExitPlanMode", "request_user_input"}
+WAIT = 600                           # seconds an unanswered agent stays on the sphere
+LOST = 1800                          # seconds without a word before an agent is taken off
+GOLDEN = math.pi * (3 - math.sqrt(5))
+MAX_DROPS = 14
 
-            frame = renderer(rw, rh, t, active)
 
-            px = max(0, (tw - rw) // 2)
-            py_ = max(0, (thl - len(frame) - 3) // 2)
+def weight_of(tool: str) -> float:
+    return .5 if tool in READS else 1.0 if tool in WRITES else 1.3 if tool in SPAWNS else .75
 
-            buf = ['\x1b[H']
-            pad = ' ' * px
-            for _ in range(py_):
-                buf.append('\x1b[K\n')
-            for line in frame:
-                buf.append(pad + line + '\x1b[K\n')
 
-            # Status lines: 1 blank line after sphere, then 3 status lines
-            buf.append('\x1b[K\n')
+def short_tool(tool: str) -> str:
+    return tool.split("__")[-1] if tool.startswith("mcp__") else tool
 
-            cl = f'CLAUDE TODAY  msgs:{today_msgs}  tools:{today_tools}'
-            sp = max(0, (tw - len(cl)) // 2)
-            buf.append(' '*sp + f'\x1b[2m{cl}\x1b[0m\x1b[K\n')
 
-            bar_cpu = min(10, int(cpu_val / 100 * 10))
-            bar_mem = min(10, int(mem_val / 100 * 10))
-            cpu_bar = '#' * bar_cpu + '-' * (10 - bar_cpu)
-            mem_bar = '#' * bar_mem + '-' * (10 - bar_mem)
-            tech = (f'CPU [{cpu_bar}] {cpu_val:5.1f}%  '
-                    f'MEM [{mem_bar}] {mem_val:4.1f}%  '
-                    f'UP {uptime_h:02d}:{uptime_m:02d}:{uptime_s:02d}')
-            sp = max(0, (tw - len(tech)) // 2)
-            buf.append(' '*sp + f'\x1b[2m{tech}\x1b[0m\x1b[K\n')
+def day_start(at: float) -> float:
+    return datetime.fromtimestamp(at).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
-            status = ['DORMANT','ACTIVE','ENGAGED','FULL POWER'][min(active, 3)]
-            ml = f'MODE: {mode.upper()}  ' if mode == 'face' else ''
-            st = f'PANES: {panes}  AGENTS: {active}  STATUS: {status}  {ml}{time.strftime("%H:%M:%S")}'
-            sp = max(0, (tw - len(st)) // 2)
-            buf.append(' '*sp + f'\x1b[2m{st}\x1b[0m\x1b[K\n')
 
-            # Clear remaining lines below
-            lines_used = py_ + len(frame) + 4
-            for _ in range(max(0, thl - lines_used)):
-                buf.append('\x1b[K\n')
+class Agent:
+    def __init__(self, ident: str, parent: str) -> None:
+        self.ident, self.parent = ident, parent
+        self.placed, self.number, self.site = False, 0, (0.0, 0.0)    # see World._place
+        self.name = "agent"
+        self.open: Dict[str, Tuple[str, float]] = {}   # calls without a result yet
+        self.ended = False
+        self.since = self.last = 0.0
+        self.tap = 0.0
 
-            sys.stdout.write(''.join(buf))
-            sys.stdout.flush()
+    def state(self, now: float) -> str:
+        """waiting, running, thinking or gone"""
+        quiet = now - self.last
+        if any(tool in ASKS for tool, _ in self.open.values()):
+            return "waiting"
+        if self.ended:
+            return "gone" if self.parent or quiet > WAIT else "waiting"
+        if quiet > (LOST if self.open or not self.parent else LOST / 10):
+            return "gone"
+        return "running" if self.open else "thinking"
 
-            el = time.monotonic() - t0
-            time.sleep(max(0.005, 0.125 - el))  # 8 FPS
 
-    except KeyboardInterrupt:
+class World:
+    """Everything the sphere shows. `now` is log time, `clock` is animation time; replaying a
+    day runs the first much faster than the second."""
+
+    def __init__(self) -> None:
+        self.agents: Dict[str, Agent] = {}
+        self.drops: List[Drop] = []
+        self.day = 0.0
+        self.tokens = self.messages = self.calls = 0
+
+    @property
+    def film(self) -> float:
+        """Thickness left on the current wafer, in nm."""
+        return FILM_START - self.tokens / TOKENS_PER_NM % FILM_START
+
+    @property
+    def wafer(self) -> int:
+        return int(self.tokens / TOKENS_PER_NM // FILM_START) + 1
+
+    def _place(self, a: Agent) -> None:
+        """Give an agent its number and its spot, the first time either is needed."""
+        if a.placed:
+            return
+        boss = self.agents.get(a.parent)
+        if boss:                     # subagents settle in a ring around the one that sent them
+            self._place(boss)
+            k = sum(b.parent == a.parent and b.placed for b in self.agents.values())
+            lat = max(-1.1, min(1.1, boss.site[0] + .5 * math.sin(k * GOLDEN + 1)))
+            a.site = (lat, boss.site[1] + .5 * math.cos(k * GOLDEN + 1) / math.cos(lat))
+        else:
+            taken = {b.number for b in self.agents.values()}
+            a.number = next(k for k in range(1, len(taken) + 2) if k not in taken)
+            a.site = (.55 * math.sin(a.number * 2.1 + .4), a.number * GOLDEN)
+        a.placed = True
+
+    def feed(self, e: Event, clock: Optional[float]) -> None:
+        """Take in one event. With clock None it is history: counted, but no drop falls."""
+        if e.at >= self.day + 86400 or not self.day:
+            midnight = day_start(e.at)
+            if midnight > self.day:  # a new day starts on a fresh wafer
+                self.day, self.tokens, self.messages, self.calls = midnight, 0, 0, 0
+        if e.kind == "tokens":
+            self.tokens += e.tokens
+            self.messages += bool(e.ref)
+            return
+        self.calls += e.kind == "call"
+        if e.kind == "done" and e.agent not in self.agents:
+            return
+        a = self.agents.get(e.agent)
+        if a is None:
+            a = self.agents[e.agent] = Agent(e.agent, e.parent)
+            a.since = e.at
+        if e.cwd:
+            a.name = os.path.basename(e.cwd.rstrip("/")) or e.cwd
+        a.last = max(a.last, e.at)
+        weight = 0.0
+        if e.kind == "prompt":
+            a.open.clear()
+            a.ended, a.since, weight = False, e.at, 1.4
+        elif e.kind == "call":
+            a.open[e.ref or str(self.calls)] = (e.tool, e.at)
+            a.ended, a.since, weight = False, e.at, weight_of(e.tool)
+        elif e.kind == "done":
+            a.open.pop(e.ref, None)
+            a.since = e.at
+            weight = 0.0 if e.ok else -1.1
+        elif e.kind == "say":
+            if a.ended:
+                a.since = e.at
+            a.ended = False
+        elif e.kind == "end":
+            a.open.clear()
+            a.ended, a.since = True, e.at
+        if weight and clock is not None:
+            self._place(a)
+            jitter = random.Random(e.ref or str(e.at))
+            self.drop((a.site[0] + jitter.uniform(-.12, .12), a.site[1] + jitter.uniform(-.16, .16)), clock, weight)
+
+    def drop(self, site: Site, clock: float, weight: float) -> None:
+        self.drops.append(Drop(site, clock, weight))
+        if len(self.drops) > MAX_DROPS:
+            self.drops.remove(min(self.drops[:-1], key=lambda d: abs(d.weight) * math.exp(d.born - clock)))
+
+    def step(self, now: float, clock: float, taps: bool = True) -> None:
+        self.drops = [d for d in self.drops if clock - d.born < Wave.LIFE]
+        for ident in [i for i, a in self.agents.items() if a.state(now) == "gone"]:
+            del self.agents[ident]
+        for a in list(self.agents.values()):
+            self._place(a)
+        for a in self.waiting(now) if taps else ():
+            if clock - a.tap > (2.6 if now - a.since < 60 else 8):
+                a.tap = clock
+                self.drop(a.site, clock, .55)
+
+    def leads(self) -> List[Agent]:
+        return [a for a in self.agents.values() if a.parent not in self.agents]
+
+    def waiting(self, now: float) -> List[Agent]:
+        """Agents that need you, the latest first."""
+        return sorted((a for a in self.agents.values() if a.state(now) == "waiting"), key=lambda a: -a.since)
+
+    def working(self, now: float) -> int:
+        return sum(a.state(now) in ("running", "thinking") for a in self.agents.values())
+
+
+class Spin:
+    """Turns the sphere: faster with more agents at work, and round to whoever is waiting."""
+
+    def __init__(self) -> None:
+        self.angle, self.speed = 0.0, .25
+
+    def push(self, amount: float) -> None:
+        self.speed = max(-6.0, min(6.0, self.speed + amount))
+
+    def step(self, dt: float, working: int, face: Optional[Site]) -> None:
+        dt = min(dt, .1)
+        if face is None:
+            self.speed += (.22 + .14 * min(working, 4) - self.speed) * min(1.0, 1.6 * dt)
+        else:
+            off = (face[1] + self.angle + math.pi) % TAU - math.pi
+            self.speed += (-5.0 * off - 4.2 * self.speed) * dt
+        self.angle = (self.angle + self.speed * dt) % (TAU * 64)
+
+
+# ── Where events come from ────────────────────────────────────────────────────────────────────
+
+Batch = List[Tuple[Event, bool]]     # the event, and whether it is happening now
+
+
+class Source:
+    label = ""
+    taps = True                      # whether an agent that waits taps on the sphere
+
+    def pull(self, clock: float) -> Batch:
+        """Events since the last call."""
+        raise NotImplementedError
+
+    def now(self, clock: float) -> float:
+        """Log time that belongs to this animation time."""
+        raise NotImplementedError
+
+    def over(self, clock: float) -> bool:
+        return False
+
+
+class Live(Source):
+    """The logs as they are being written."""
+
+    def __init__(self) -> None:
+        self.batches: "queue.SimpleQueue[List[Event]]" = queue.SimpleQueue()
+        watcher = Watcher(day_start(time.time()))
+        threading.Thread(target=watcher.follow, args=(self.batches,), daemon=True).start()
+
+    def now(self, clock: float) -> float:
+        return time.time()
+
+    def pull(self, clock: float) -> Batch:
+        out: Batch = []
+        while not self.batches.empty():
+            recent = time.time() - 5
+            out += [(e, e.at > recent) for e in self.batches.get()]
+        return out
+
+
+class Replay(Source):
+    """One day of logs in a minute, from the first pull. Long silences are cut short."""
+    SECONDS = 60
+    SILENCE = 90                     # seconds of log time kept of a gap
+    taps = False
+
+    def __init__(self, day: float) -> None:
+        watcher = Watcher(day)
+        watcher.discover()
+        self.events = [e for e in watcher.poll() if e.at < day + 86400]
+        self.mark = [0.0] * len(self.events)           # when each event falls, with the gaps cut
+        for i in range(1, len(self.events)):
+            self.mark[i] = self.mark[i - 1] + min(self.SILENCE, self.events[i].at - self.events[i - 1].at)
+        self.rate = max(1.0, self.mark[-1] / self.SECONDS) if self.mark else 1.0
+        self.start: Optional[float] = None
+        self.next = 0
+
+    def _along(self, clock: float) -> float:
+        return (clock - (clock if self.start is None else self.start)) * self.rate
+
+    def now(self, clock: float) -> float:
+        if not self.events:
+            return 0.0
+        i = max(0, self.next - 1)
+        return self.events[i].at + self._along(clock) - self.mark[i]
+
+    def pull(self, clock: float) -> Batch:
+        if self.start is None:
+            self.start = clock
+        begin, along = self.next, self._along(clock)
+        while self.next < len(self.events) and self.mark[self.next] <= along:
+            self.next += 1
+            self.label = time.strftime("%H:%M", time.localtime(self.events[self.next - 1].at))
+        return [(e, True) for e in self.events[begin:self.next]]
+
+    def over(self, clock: float) -> bool:
+        return self.next == len(self.events) and self._along(clock) >= (self.mark[-1] + 4 * self.rate if self.mark else 0)
+
+
+class Demo(Source):
+    """Three made-up agents, always the same ones."""
+    label = "demo"
+    EPOCH = 1.7e9
+
+    def __init__(self, clock: float) -> None:
+        self.start = clock
+        self.script = heapq.merge(*(self._agent(name, seed, first) for name, seed, first in
+                                    (("compiler", 3, .8), ("robot-arm", 8, 3.5), ("thesis", 5, 7.0))),
+                                  key=lambda e: e.at)
+        self.held: Optional[Event] = None
+
+    def _agent(self, name: str, seed: int, t: float) -> Iterator[Event]:
+        rng = random.Random(seed)
+        while True:
+            me = Event(self.EPOCH + t, "prompt", name, "/" + name)
+            yield me
+            for _ in range(rng.randint(5, 10)):
+                t += rng.uniform(.6, 2.2)
+                tool = rng.choice(("Read", "Read", "Grep", "Edit", "Edit", "Bash", "Bash", "Agent"))
+                ref = "%s%d" % (name, t * 1000)
+                yield me._replace(at=self.EPOCH + t, kind="tokens", ref=ref, tokens=rng.randint(700, 3200))
+                yield me._replace(at=self.EPOCH + t, kind="call", tool=tool, ref=ref)
+                if tool == "Agent":
+                    for _ in range(rng.randint(3, 6)):
+                        t += rng.uniform(.3, .9)
+                        sub = me._replace(at=self.EPOCH + t, agent=ref + rng.choice("abc"), parent=name)
+                        yield sub._replace(kind="call", tool="Read", ref="%f" % t)
+                    for each in "abc":
+                        yield sub._replace(kind="end", agent=ref + each)
+                t += rng.uniform(.4, 2.0)
+                yield me._replace(at=self.EPOCH + t, kind="done", ref=ref, ok=rng.random() > .12)
+            t += 1
+            yield me._replace(at=self.EPOCH + t, kind="end")
+            t += rng.uniform(6, 11)
+
+    def now(self, clock: float) -> float:
+        return self.EPOCH + clock - self.start
+
+    def pull(self, clock: float) -> Batch:
+        out: Batch = []
+        while True:
+            e = self.held or next(self.script)
+            if e.at > self.now(clock):
+                self.held = e
+                return out
+            self.held = None
+            out.append((e, True))
+
+
+class Host:
+    """CPU and memory in use, sampled every few seconds."""
+
+    def __init__(self) -> None:
+        self.cpu = self.memory = -1.0
+        self.ticks = (0, 0)
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        while True:
+            try:
+                self._linux() if os.path.exists("/proc/stat") else self._mac()
+            except (OSError, ValueError, subprocess.SubprocessError, LookupError):
+                self.cpu = self.memory = -1.0
+            time.sleep(5)
+
+    def _linux(self) -> None:
+        with open("/proc/stat") as f:
+            ticks = [int(v) for v in f.readline().split()[1:9]]
+        idle, total = ticks[3] + ticks[4], sum(ticks)
+        if total > self.ticks[1]:
+            self.cpu = 100 * (1 - (idle - self.ticks[0]) / (total - self.ticks[1]))
+        self.ticks = (idle, total)
+        with open("/proc/meminfo") as f:
+            info = {k: int(v.split()[0]) for k, v in (line.split(":") for line in f)}
+        self.memory = 100 * (1 - info["MemAvailable"] / info["MemTotal"])
+
+    def _mac(self) -> None:
+        def ask(*command: str) -> str:
+            return subprocess.run(command, capture_output=True, text=True, timeout=4, check=True).stdout
+        self.cpu = min(100.0, sum(map(float, ask("ps", "-A", "-o", "%cpu=").split())) / (os.cpu_count() or 1))
+        pages = ask("vm_stat")
+        size = int(re.findall(r"page size of (\d+)", pages)[0])
+        used = sum(int(re.findall(name + r":\s+(\d+)", pages)[0])
+                   for name in ("Pages active", "Pages wired down", "Pages occupied by compressor"))
+        self.memory = 100 * used * size / int(ask("sysctl", "-n", "hw.memsize"))
+
+
+# ── Terminal ──────────────────────────────────────────────────────────────────────────────────
+
+BOLD, DIM, BADGE, PLAIN = "\x1b[0;1m", "\x1b[0;2m", "\x1b[0;1;7m", "\x1b[0m"
+
+
+def cells(text: str) -> List[str]:
+    """One entry per column: a wide character is followed by an empty one. Control characters
+    are dropped, so a directory name cannot send escapes to the terminal."""
+    out: List[str] = []
+    for c in text:
+        if c.isprintable() and not unicodedata.combining(c):
+            out += [c, ""] if unicodedata.east_asian_width(c) in "WF" else [c]
+    return out
+
+
+def clip(text: str, width: int) -> List[str]:
+    row = cells(text)
+    if len(row) <= width:
+        return row
+    row = row[:max(0, width - 1)]
+    if row and unicodedata.east_asian_width(row[-1] or " ") in "WF":
+        row[-1] = " "                # half of a wide character
+    return row + ["…"][:width]
+
+
+class Canvas:
+    """A grid of styled characters that knows how to update a terminal showing the last one."""
+
+    def __init__(self, cols: int, rows: int) -> None:
+        self.cols, self.rows = cols, rows
+        self.chars, self.styles = [" "] * (cols * rows), [""] * (cols * rows)
+
+    def put(self, x: int, y: int, row: List[str], style: str = "") -> None:
+        for i, c in enumerate(row):
+            if 0 <= x + i < self.cols and 0 <= y < self.rows:
+                self.chars[y * self.cols + x + i], self.styles[y * self.cols + x + i] = c, style
+
+    def paste(self, x: int, y: int, cols: int, chars: List[str], styles: List[str]) -> None:
+        for r in range(len(chars) // cols):
+            a = (y + r) * self.cols + x
+            self.chars[a:a + cols], self.styles[a:a + cols] = chars[r * cols:(r + 1) * cols], styles[r * cols:(r + 1) * cols]
+
+    def update(self, old: "Optional[Canvas]") -> str:
+        """Escapes that turn `old` into this canvas; the whole screen if there is no old one."""
+        fresh = old is None or (old.cols, old.rows) != (self.cols, self.rows)
+        out = ["\x1b[0m\x1b[2J"] if fresh else []
+        if old is None or fresh:
+            old = Canvas(self.cols, self.rows)
+        pen = None
+        for y in range(self.rows):
+            a, b = y * self.cols, (y + 1) * self.cols
+            chars, styles, was, wore = self.chars[a:b], self.styles[a:b], old.chars[a:b], old.styles[a:b]
+            if chars == was and styles == wore:
+                continue
+            at = -9
+            for x, (c, s, oc, os_) in enumerate(zip(chars, styles, was, wore)):
+                if c == oc and (s == os_ or (c == " " and "7m" not in s + os_)):
+                    continue
+                if x != at:
+                    if 0 < x - at <= 4 and "" not in chars[at:x]:
+                        for i in range(at, x):    # cheaper than moving the cursor
+                            pen = self._pen(out, pen, styles[i])
+                            out.append(chars[i])
+                    else:
+                        out.append("\x1b[%d;%dH" % (y + 1, x + 1))
+                pen = self._pen(out, pen, s)
+                out.append(c)
+                at = x + 1
+        return "".join(out)
+
+    @staticmethod
+    def _pen(out: List[str], pen: Optional[str], style: str) -> str:
+        if style != pen:
+            if pen is None or pen.startswith("\x1b[0") or not style:
+                out.append(PLAIN)
+            out.append(style)
+        return style
+
+    def text(self) -> str:
+        """The canvas as lines, for a pipe or a file."""
+        lines = []
+        for y in range(self.rows):
+            a, pen = y * self.cols, ""
+            out: List[str] = []
+            end = max((x + 1 for x in range(self.cols) if self.chars[a + x] != " "), default=0)
+            for x in range(end):
+                pen = self._pen(out, pen, self.styles[a + x]) if self.styles[a + x] != pen else pen
+                out.append(self.chars[a + x])
+            lines.append("".join(out) + (PLAIN if pen else ""))
+        return "\n".join(lines)
+
+
+class Terminal:
+    """Owns the tty: alternate screen, single keys, mouse, and putting everything back."""
+    ENTER = "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h"
+    LEAVE = "\x1b[0m\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l"
+
+    def __init__(self) -> None:
+        self.fd = sys.stdin.fileno()
+        self.saved = termios.tcgetattr(self.fd)
+        self.pending = b""
+        self.shown: Optional[Canvas] = None
+
+    def __enter__(self) -> "Terminal":
+        tty.setcbreak(self.fd)
+        self.write(self.ENTER)
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))
+        signal.signal(signal.SIGTSTP, self._suspend)
+        return self
+
+    def __exit__(self, *_) -> None:
+        try:
+            self.write(self.LEAVE)
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
+        except (OSError, termios.error):
+            pass                     # the terminal is already gone
+
+    def _suspend(self, *_) -> None:
+        self.__exit__()
+        os.kill(os.getpid(), signal.SIGSTOP)
+        tty.setcbreak(self.fd)       # continues here after fg
+        self.write(self.ENTER)
+        self.shown = None
+
+    def write(self, text: str) -> None:
+        data = text.encode("utf-8", "replace")
+        while data:
+            data = data[os.write(sys.stdout.fileno(), data):]
+
+    def show(self, canvas: Canvas) -> int:
+        body = canvas.update(self.shown)
+        self.shown = canvas
+        if body:                     # synchronized update: the terminal swaps the frame in one go
+            self.write("\x1b[?2026h" + body + "\x1b[?2026l")
+        return len(body)
+
+    def keys(self, wait: float) -> List[str]:
+        """Keys and mouse reports that arrive within `wait` seconds."""
+        if select.select([self.fd], [], [], max(0.0, wait))[0]:
+            data = os.read(self.fd, 1024)
+            if not data:
+                sys.exit(0)
+            self.pending += data
+        found = re.findall(rb"\x1b\[<[\d;]+[mM]|\x1b\[[\d;?]*[A-Za-z]|\x1bO.|[^\x1b]", self.pending)
+        self.pending = self.pending[sum(map(len, found)):][-32:] if found else self.pending[-32:]
+        return [k.decode("ascii", "replace") for k in found]
+
+    def is_dark(self) -> bool:
+        """Ask for the background colour. Every terminal answers the second question, so if that
+        answer comes alone, the first is not supported and there is nothing to wait for."""
+        self.write("\x1b]11;?\x1b\\\x1b[c")
+        reply, until = b"", time.monotonic() + .5
+        while time.monotonic() < until and not re.search(rb"\x1b\[\?[\d;]*c", reply):
+            if select.select([self.fd], [], [], .05)[0]:
+                reply += os.read(self.fd, 1024)
+        rgb = re.search(rb"11;rgb:([\da-fA-F]+)/([\da-fA-F]+)/([\da-fA-F]+)", reply)
+        if rgb:
+            r, g, b = (int(v, 16) / (16 ** len(v) - 1) for v in rgb.groups())
+            return .299 * r + .587 * g + .114 * b < .5
+        return os.environ.get("COLORFGBG", "").split(";")[-1] not in ("7", "15")
+
+    @staticmethod
+    def aspect() -> float:
+        """Height of a character over its width, if the terminal knows."""
+        try:
+            rows, cols, x, y = struct.unpack("HHHH", fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"\0" * 8))
+            ratio = (y / rows) / (x / cols)
+            return ratio if 1.5 < ratio < 3 else 2.0
+        except (OSError, ZeroDivisionError):
+            return 2.0
+
+
+def color_depth() -> int:
+    if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
+        return 0
+    if os.environ.get("COLORTERM") in ("truecolor", "24bit") or "direct" in os.environ.get("TERM", ""):
+        return 1 << 24
+    return 256
+
+
+# ── The picture ───────────────────────────────────────────────────────────────────────────────
+
+def ago(seconds: float) -> str:
+    s = max(0, int(seconds))
+    return "%ds" % s if s < 60 else "%dm" % (s // 60) if s < 3600 else "%dh" % (s // 3600)
+
+
+def amount(n: int) -> str:
+    return str(n) if n < 1000 else "%.1fk" % (n / 1000) if n < 10000 else "%dk" % (n // 1000) if n < 10 ** 6 else "%.1fM" % (n / 10 ** 6)
+
+
+class View:
+    """Lays out the sphere, the list of agents and the line of figures."""
+    KEYS = "q quit   p palette   r replay today   click or scroll on the sphere"
+
+    def __init__(self, dark: bool = True, depth: int = 1 << 24, green: bool = False) -> None:
+        self.dark, self.depth, self.green = dark, depth, green
+        self.palette = film_palette(dark, depth, green)
+        self.relief, self.wave = Relief(), Wave()
+        self.shape, self.lines = (1, 1, 2.0), 0
+        self.orb = Orb(1, 1, self.relief, self.wave)
+
+    def toggle(self) -> None:
+        self.green = not self.green
+        self.palette = film_palette(self.dark, self.depth, self.green)
+
+    def fit(self, cols: int, rows: int, aspect: float) -> None:
+        if self.shape != (cols, rows, aspect):
+            self.shape = (cols, rows, aspect)
+            self.lines = 0 if rows < 14 or cols < 30 else max(2, min(6, (rows - 12) // 5))
+            self.orb = Orb(cols, max(1, rows - (self.lines + 3 if self.lines else 0)), self.relief, self.wave, aspect)
+
+    def hit(self, x: int, y: int, spin: float) -> Optional[Site]:
+        n = self.orb.pick(x, y)
+        return to_site(n, spin) if n else None
+
+    def draw(self, world: World, now: float, clock: float, spin: float, label: str = "",
+             host: Optional[Host] = None, keys: bool = False) -> Canvas:
+        orb, (cols, rows, _) = self.orb, self.shape
+        canvas = Canvas(cols, rows)
+        canvas.paste(0, 0, cols, *orb.draw(self.palette, world.film, spin, clock * .05, world.drops, clock))
+        waiting = world.waiting(now)
+        for a in world.leads():
+            v = to_view(a.site, spin)
+            if v[2] > .3 and self.lines and a.number < 10:
+                x, y = orb.project(v)
+                canvas.put(x - 1, y, cells(" %d " % a.number), BADGE if a in waiting else BOLD)
+        if self.lines:
+            self._agents(canvas, world, now, orb.rows + 1, live=not label)
+            self._figures(canvas, world, rows - 1, label, host, keys)
+        return canvas
+
+    def _agents(self, canvas: Canvas, world: World, now: float, top: int, live: bool) -> None:
+        width = min(58, canvas.cols - 4)
+        left, name_w = (canvas.cols - width) // 2, max(8, (width - 9) * 2 // 5)
+        leads = world.leads()
+        if not leads:
+            line = "No agents at work. Start Claude Code or Codex, or press d for a demo."
+            line = line if live and len(line) < canvas.cols else "No agents at work."
+            canvas.put((canvas.cols - len(line)) // 2, top, cells(line), DIM)
+            return
+        order = {a: (a.state(now) == "waiting", a.last) for a in leads}
+        shown = sorted(leads, key=lambda a: order[a], reverse=True)
+        if len(shown) > self.lines > 2:
+            canvas.put(left + 3, top + self.lines - 1, cells("and %d more" % (len(shown) - self.lines + 1)), DIM)
+            shown = shown[:self.lines - 1]
+        for y, a in enumerate(sorted(shown[:self.lines], key=lambda a: a.number), top):
+            state = a.state(now)
+            helpers = sum(b.parent == a.ident for b in world.agents.values())
+            doing = ("waiting for you" if state == "waiting" else "%d subagents" % helpers if helpers > 1
+                     else "1 subagent" if helpers else short_tool(list(a.open.values())[-1][0]) if a.open else "thinking")
+            style = BOLD if state == "waiting" else PLAIN
+            canvas.put(left, y, cells(str(a.number)), style)
+            canvas.put(left + 3, y, clip(a.name, name_w), style)
+            canvas.put(left + 4 + name_w, y, clip(doing, width - name_w - 10), style)
+            age = ago(now - a.since)
+            canvas.put(left + width - len(age), y, cells(age), DIM)
+
+    def _figures(self, canvas: Canvas, world: World, y: int, label: str, host: Optional[Host], keys: bool) -> None:
+        if keys:
+            canvas.put(max(0, (canvas.cols - len(self.KEYS)) // 2), y, clip(self.KEYS, canvas.cols), DIM)
+            return
+        parts = [label] if label else []
+        parts += ["film %d nm" % round(world.film), "wafer %d" % world.wafer, amount(world.tokens) + " tokens",
+                  "%s messages" % amount(world.messages), "%s calls" % amount(world.calls)]
+        if host and host.cpu >= 0:
+            parts += ["cpu %d%%" % host.cpu, "memory %d%%" % host.memory]
+        while len(parts) > 1 and len("   ".join(parts)) > canvas.cols - 2:
+            parts.pop()
+        x = (canvas.cols - len("   ".join(parts))) // 2
+        for part in parts:
+            tint = self.palette[min(len(self.palette) - 1, int(world.film / FILM_STEP))][INKS * 3 // 4]
+            canvas.put(x, y, cells(part), PLAIN + tint if part.startswith("film") else DIM)
+            x += len(part) + 3
+
+
+# ── Main ──────────────────────────────────────────────────────────────────────────────────────
+
+def snapshot(args: argparse.Namespace) -> None:
+    """One frame on standard output, for a pipe, a login message or a test."""
+    size = shutil.get_terminal_size((80, 30))
+    view, world, spin = View(args.theme != "light", color_depth(), args.green), World(), Spin()
+    view.fit(size.columns, size.lines - 1, 2.0)
+    if args.demo:
+        source, clock = Demo(0.0), 0.0
+        while clock < 9.5:
+            clock += .05
+            for e, live in source.pull(clock):
+                world.feed(e, clock if live else None)
+            world.step(source.now(clock), clock)
+            spin.step(.05, world.working(source.now(clock)), None)
+        now = source.now(clock)
+    else:
+        watcher, now, clock = Watcher(day_start(time.time())), time.time(), 0.0
+        watcher.discover()
+        for e in watcher.poll():
+            world.feed(e, None)
+        world.step(now, clock, taps=False)
+    print(view.draw(world, now, clock, spin.angle, "demo" if args.demo else "").text())
+
+
+def play(args: argparse.Namespace) -> None:
+    source: Source
+    if args.replay:
+        source = Replay(args.replay)
+        if not source.events:
+            sys.exit("agent-orb: no agent logs for " + time.strftime("%Y-%m-%d", time.localtime(args.replay)))
+    else:
+        source = Demo(time.monotonic()) if args.demo else Live()
+    host, world, spin = Host(), World(), Spin()
+    with Terminal() as term:
+        dark = term.is_dark() if args.theme == "auto" else args.theme == "dark"
+        view = View(dark, color_depth(), args.green)
+        last = time.monotonic()
+        hint = last + 5
+        while True:
+            clock = time.monotonic()
+            for e, live in source.pull(clock):
+                world.feed(e, clock if live else None)
+            now = source.now(clock)
+            world.step(now, clock, source.taps)
+            waiting = world.waiting(now) if source.taps else []
+            spin.step(clock - last, world.working(now), waiting[0].site if waiting else None)
+            last = clock
+            size = os.get_terminal_size(sys.stdout.fileno())
+            view.fit(max(1, size.columns), max(1, size.lines), term.aspect())
+            term.show(view.draw(world, now, clock, spin.angle, source.label, host, clock < hint))
+            if source.over(clock):
+                source, world = Live(), World()
+            busy = world.drops or abs(spin.speed) > 1
+            due = clock + 1 / (args.fps if busy else min(args.fps, 12))
+            while True:
+                left = due - time.monotonic()
+                for key in term.keys(left):
+                    mouse = re.match(r"\x1b\[<(\d+);(\d+);(\d+)M", key)
+                    if mouse:
+                        button, x, y = (int(v) for v in mouse.groups())
+                        site = view.hit(x - 1, y - 1, spin.angle)
+                        if button in (64, 65):
+                            spin.push(.5 if button == 64 else -.5)
+                        elif button == 0 and site:
+                            world.drop(site, time.monotonic(), 1.2)
+                    elif key == "q":
+                        return
+                    elif key == "p":
+                        view.toggle()
+                    elif key == "?":
+                        hint = time.monotonic() + 5
+                    elif key == "d":
+                        source, world = Live() if isinstance(source, Demo) else Demo(time.monotonic()), World()
+                    elif key == "r":
+                        source, world = Replay(day_start(time.time())), World()
+                if due - time.monotonic() <= 0:
+                    break
+
+
+def a_day(text: str) -> float:
+    if text == "today":
+        return day_start(time.time())
+    if text == "yesterday":
+        return day_start(day_start(time.time()) - 3600)
+    try:
+        return datetime.strptime(text, "%Y-%m-%d").timestamp()
+    except ValueError:
+        raise argparse.ArgumentTypeError("use today, yesterday or a date like 2026-12-26") from None
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="agent-orb", description=__doc__.split("\n\n")[0].split(": ", 1)[1].capitalize())
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--demo", action="store_true", help="show made-up agents instead of yours")
+    source.add_argument("--replay", metavar="DAY", nargs="?", const="today", type=a_day,
+                        help="play a day back in one minute: today, yesterday or YYYY-MM-DD")
+    parser.add_argument("--once", action="store_true", help="print a single frame and exit")
+    parser.add_argument("--green", action="store_true", help="the original green phosphor look")
+    parser.add_argument("--theme", choices=("auto", "dark", "light"), default="auto", help="background of your terminal")
+    parser.add_argument("--fps", type=int, default=24, choices=range(1, 61), metavar="1-60", help="frame rate while something moves (default 24)")
+    parser.add_argument("--version", action="version", version="agent-orb " + __version__)
+    args = parser.parse_args()
+    still = args.once or not (sys.stdin.isatty() and sys.stdout.isatty())
+    if still and args.replay:
+        parser.error("--replay needs a terminal to play in")
+    try:
+        if still:
+            snapshot(args)
+        else:
+            play(args)
+    except (KeyboardInterrupt, BrokenPipeError):
         pass
-    finally:
-        sys.stdout.write('\x1b[?25h\x1b[2J\x1b[H')
-        sys.stdout.flush()
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()
