@@ -1,13 +1,13 @@
+# agent-orb
+
+A sphere for the terminal that ripples when Claude Code or Codex calls a tool, and turns to show you which agent is waiting for you.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/demo-dark.webp">
-    <img src="assets/demo-light.webp" width="560" alt="A sphere made of characters turning in a terminal. Rings of brighter characters spread from numbered points on it, and a list below says what agents 1, 2 and 3 are doing.">
+    <img src="assets/demo-light.webp" width="560" alt="A sphere made of characters turning in a terminal. Rings of denser characters spread from numbered points on it, and a list below says what agents 1, 2 and 3 are doing.">
   </picture>
 </p>
-
-# agent-orb
-
-A sphere for the terminal that ripples when your coding agents work. It follows Claude Code and Codex.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/koshibatRL/agent-orb/main/agent-orb -o agent-orb
@@ -15,51 +15,63 @@ chmod +x agent-orb
 ./agent-orb --demo
 ```
 
-It is one Python file with no dependencies, for Python 3.9 or later on macOS and Linux. With uv, `uvx --from git+https://github.com/koshibatRL/agent-orb agent-orb` runs it without installing anything.
+Without options it follows your own agents. Put the file on your `PATH` to call it as `agent-orb`. With uv, one command is enough:
+
+```bash
+uvx --from git+https://github.com/koshibatRL/agent-orb agent-orb --demo
+```
+
+It is one Python file with no dependencies, for Python 3.9 or later on macOS and Linux. It only reads the agents' session logs. It opens no network connection and writes no files.
 
 ## Reading the sphere
 
-Each agent has a numbered spot. When it calls a tool, a drop lands there and a ring runs outwards. Reading a file makes a small ring, editing one a larger ring, and your own prompts make the largest. A call that fails leaves a dent. The rings cross to the far side and close up at the opposite point, so work on the back of the sphere reaches you too.
+Each agent has a numbered spot, and its subagents land around it. When an agent calls a tool, a drop falls there and a ring runs outwards. Reading a file makes a faint ring, editing one a stronger ring, and your own prompts the strongest. A failed call makes a dip instead of a crest (Claude Code only). Each ring runs to the far side and closes up at the opposite point, so a call on the back shows on the front within about two seconds.
 
-When an agent finishes its turn or asks a question, the sphere stops turning, brings that agent's number round to you and taps on it. An agent that has finished leaves the sphere after ten minutes without an answer.
+When an agent finishes its turn or asks a question, the sphere turns that agent's number to the front, stops there and taps on it. A finished agent leaves after ten minutes if you do not reply. One with an open question stays for four hours.
 
-The color is the day's output. The sphere is coated with 300 nm of silicon nitride, and every 1,000 output tokens etch away one nanometer. At zero you get a new wafer, and at midnight too.
+The color shows how much the agents have written today. The sphere is coated with 300 nm of silicon nitride, and every 1,000 output tokens etch away one nanometer. A new wafer starts at zero and at midnight.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/film-dark.webp">
-    <img src="assets/film-light.webp" width="100%" alt="Seven spheres with film from 300 nm down to 0 nm: green and brown, teal, violet and orange, olive, blue, brown and purple, and grey.">
+    <img src="assets/film-light.webp" width="100%" alt="Five spheres with film from 300 nm down to 0 nm: green and brown, blue and violet, olive and teal, blue and red, and grey.">
   </picture>
 </p>
 
-The hues are computed from the interference of light reflected at the top and the bottom of the film, the way a wafer color chart comes about. Only the hue is physical. Brightness follows the shading, and pale colors are strengthened so the characters stay readable.
+The film is uneven by up to about 70 nm, so one sphere shows several neighboring colors. The number is the nominal thickness.
+
+The hues are computed from the interference between light reflected at the top and at the bottom of the film, the effect behind the color charts used to judge film thickness. The refractive indices are measured ones, from Philipp (1973) for the nitride and Green (2008) for the silicon below it. Only the hue comes from the physics. Brightness follows the shading, and saturation is evened out so the characters stay readable.
 
 ## Using it
 
 | Command | What it does |
 |:--|:--|
 | `agent-orb` | follow the agents running now |
-| `agent-orb --replay` | play today back in one minute, silences cut short; also `yesterday` or a date |
+| `agent-orb --replay [DAY]` | play a day back in a minute, with silences cut short; `DAY` is `today`, `yesterday` or `YYYY-MM-DD` |
 | `agent-orb --demo` | made-up agents |
 | `agent-orb --once` | print a single frame |
-| `agent-orb --green` | the green of the first version |
+| `agent-orb --green` | one green instead of the film colors |
+| `agent-orb --theme light` | for a light background that is not detected (or `dark`) |
 
-While it runs, click the sphere to drop something on it and scroll to spin it. `p` switches the palette, `r` replays today, `d` starts the demo, `?` shows the keys and `q` quits.
+Click the sphere to make a wave and scroll to spin it. `p` switches the palette, `r` replays today, `d` turns the demo on and off, `?` shows the keys and `q` quits.
 
-It reads the background color of the terminal and adapts to light and dark. Without true color it uses 256 colors, and it respects `NO_COLOR`.
+The bottom line shows the film, today's tokens, messages and calls, and the CPU and memory in use. Those two come from `ps`, `vm_stat` and `sysctl` on macOS and from `/proc` on Linux.
+
+Without true color it uses 256 colors, and it respects `NO_COLOR`.
 
 ## How it works
 
-**The waves** are sums of 41 Legendre polynomials, the round modes of a sphere. A wave depends only on the angle from where the drop fell, so one table serves every drop. Wavefronts are drawn with `-`, `/`, `|` and `\`, whichever runs along the ring.
+**The waves** are sums of the Legendre polynomials P₁ to P₄₁, the modes of a sphere that are symmetric about the point of impact. At a given age a wave depends only on the angle from that point, so one table serves every drop. Wavefronts are drawn with `-`, `/`, `|` or `\`, whichever is closest to the direction of the ring.
 
-**The sphere** turns about a fixed axis, so everything that depends on a cell's position is computed once per window size. Turning is an offset into a table of the surface, and a drop costs one dot product and two lookups per cell. A frame of 100 by 46 characters takes 1.4 ms on an M2 Pro when nothing happens and 7 ms with 14 rings at once, the most it keeps.
+**The sphere** turns about a fixed axis, so everything that depends on a cell's position is computed once per window size. Turning is an offset into a table of the surface, and a drop costs one dot product and two lookups per cell. Drawing a window of 100 by 46 characters takes about 2 ms on an M2 Pro when nothing happens and 10 ms with 14 rings, the maximum.
 
-**The agents** are followed through the session logs that Claude Code and Codex write under `~/.claude` and `~/.codex`. agent-orb only reads them. It opens no network connection and writes no files.
+**The agents** are read from the session logs that Claude Code and Codex write under `~/.claude` and `~/.codex`.
 
 ## Limits
 
 - Neither log format is documented, so an update to either tool can break this. Lines it does not understand are skipped.
-- Claude Code does not log that it is waiting for a permission. Until you answer, the agent shows the tool it wants to run.
+- Claude Code does not log that it is waiting for a permission, so the sphere cannot turn to that agent. The list shows the tool it wants to run.
+- An agent whose log is silent for 30 minutes leaves the sphere, even if a long command is still running.
 - Codex support follows the format in its source code and is tested against made-up logs only.
 
 ## Development

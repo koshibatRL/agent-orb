@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -27,7 +28,7 @@ sys.modules["agent_orb"] = orb
 _loader.exec_module(orb)
 
 PENDIN = 0x20000000 if sys.platform == "darwin" else 0
-NOON = orb.day_start(time.time()) + 12 * 3600
+NOON = orb.day_start(time.time()) - 12 * 3600       # yesterday, so that files written now are newer
 
 
 def stamp(at):
@@ -162,6 +163,34 @@ class Logs(unittest.TestCase):
         self.assertEqual((events[1].tool, events[2].ref, events[2].ok), ("Edit", "t1", False))
         self.assertAlmostEqual(events[0].at, NOON + .25, places=3)
 
+    def test_a_copied_transcript_adds_no_calls(self):
+        for name in ("s", "copy"):
+            self.claude(name, self.said(NOON, "m1", 9, {"type": "tool_use", "id": "t1", "name": "Edit"}))
+        self.assertEqual([e.kind for e in self.read()].count("call"), 1)
+
+    def test_local_commands_are_not_prompts(self):
+        for text in ("<command-name>/model</command-name>", "<local-command-stdout>ok</local-command-stdout>", "<bash-input>ls</bash-input>"):
+            self.claude("s", {"type": "user", "timestamp": stamp(NOON), "message": {"content": text}})
+        self.assertEqual(self.read(), [])
+
+    def test_a_cut_off_answer_ends_the_turn_too(self):
+        self.claude("s", self.said(NOON, "m1", 0, stop="max_tokens"), self.said(NOON, "m2", 0, stop=None), self.said(NOON, "m3", 0, stop="pause_turn"))
+        self.assertEqual([e.kind for e in self.read()], ["end", "say", "say"])
+
+    def test_one_absurd_line_does_not_stop_the_rest(self):
+        self.claude("s", "[" * 200_000 + "\n", self.said(NOON, "m1", 0, stop="end_turn"))
+        self.assertEqual([e.kind for e in self.read()], ["end"])
+
+    def test_leaving_live_mode_stops_its_thread(self):
+        before = threading.active_count()
+        live = orb.Live()
+        self.assertEqual(threading.active_count(), before + 1)
+        live.close()
+        until = time.time() + 5
+        while threading.active_count() > before and time.time() < until:
+            time.sleep(.01)
+        self.assertEqual(threading.active_count(), before)
+
     def test_an_interrupted_agent_waits(self):
         self.claude("s", {"type": "user", "timestamp": stamp(NOON), "message": {"content": [{"type": "text", "text": "[Request interrupted by user]"}]}})
         self.assertEqual([e.kind for e in self.read()], ["end"])
@@ -263,7 +292,24 @@ class Agents(unittest.TestCase):
 
     def test_a_question_waits_for_you(self):
         self.feed("call", tool="AskUserQuestion", ref="1")
-        self.assertEqual(self.state(NOON + 1), "waiting")
+        self.assertEqual(self.state(NOON + 3600), "waiting")
+        self.assertEqual(self.state(NOON + orb.ASKED), "gone")
+
+    def test_a_call_that_cannot_be_matched_is_not_left_open(self):
+        self.feed("prompt")
+        self.feed("call", tool="web_search")
+        self.assertEqual((self.state(NOON + 1), self.world.calls), ("thinking", 1))
+
+    def test_a_parent_stays_while_its_subagents_work(self):
+        self.feed("prompt")
+        self.feed("end")
+        later = NOON + orb.WAIT + 5
+        self.feed("call", "sub", at=later, tool="Read", ref="1", parent="a")
+        self.world.step(later, 0)
+        self.assertEqual({a.ident: a.number for a in self.world.leads()}, {"a": 1})
+        self.feed("end", "sub", at=later, parent="a")
+        self.world.step(later, 0)
+        self.assertEqual(self.world.agents, {})
 
     def test_a_finished_subagent_leaves_quietly(self):
         self.feed("prompt")
@@ -305,6 +351,46 @@ class Agents(unittest.TestCase):
         self.feed("tokens", tokens=100_000, ref="m")
         self.feed("tokens", at=NOON + 86400, tokens=1000, ref="n")
         self.assertEqual((self.world.film, self.world.messages), (299, 1))
+
+    def test_midnight_comes_without_events_too(self):
+        self.feed("tokens", tokens=100_000, ref="m")
+        self.world.step(NOON + 11 * 3600, 0)
+        self.assertEqual(self.world.film, 200)
+        self.world.step(orb.day_start(time.time()) + 1, 0)
+        self.assertEqual(self.world.film, 300)
+
+
+class Keys(unittest.TestCase):
+    def setUp(self):
+        self.term = orb.Terminal.__new__(orb.Terminal)
+        self.term.fd, self.write = os.pipe()
+        self.addCleanup(os.close, self.term.fd)
+        self.addCleanup(os.close, self.write)
+        self.term.pending, self.term.heard, self.term.pasting = b"", 0.0, False
+
+    def keys(self, *chunks):
+        """What is read of each chunk; None is a second of silence."""
+        out = []
+        for chunk in chunks:
+            if chunk is None:
+                self.term.heard -= 1
+            else:
+                os.write(self.write, chunk)
+            out.append([k for k in self.term.keys(0) if not k.startswith("\x1b") or "<" in k])
+        return out
+
+    def test_escape_does_not_repeat_the_next_key(self):
+        self.assertEqual(self.keys(b"\x1bp"), [[]])                 # Alt-p is another key
+        self.assertEqual(self.keys(b"\x1b", None, b"p"), [[], [], ["p"]])
+        self.assertEqual(self.keys(b"\x1b" * 40 + b"[Ad"), [["d"]])
+
+    def test_sequences_may_arrive_in_pieces(self):
+        self.assertEqual(self.keys(b"a\x1b[<0;4", b"5;15", b"Mb"), [["a"], [], ["\x1b[<0;45;15M", "b"]])
+        self.assertEqual(self.keys(b"\x1b]11;rgb:dddd/dd", b"dd/dddd\x1b", b"\\q"), [[], [], ["q"]])
+        self.assertEqual(self.keys(b"\x1b[3~\x1bOPx\x1b[1;5Cy"), [["x", "y"]])
+
+    def test_pasted_text_is_not_typed(self):
+        self.assertEqual(self.keys(b"a\x1b[200~quit ", b"d" * 9000, b"\x1b[20", b"1~b"), [["a"], [], [], ["b"]])
 
 
 class Emulator:
@@ -354,6 +440,7 @@ class Drawing(unittest.TestCase):
 
     def test_names_cannot_send_escapes_and_wide_names_keep_the_grid(self):
         self.assertEqual("".join(orb.cells("a\x1b]0;x\x07\nb")), "a]0;xb")
+        self.assertEqual(orb.cells("カ\u3099"), ["ガ", ""])
         self.assertEqual(orb.cells("球x"), ["球", "", "x"])
         for width in range(1, 9):
             self.assertLessEqual(len(orb.clip("球体の名前", width)), width)
@@ -369,6 +456,12 @@ class Program(unittest.TestCase):
         self.assertIn("compiler", plain)
         self.assertLessEqual(max(map(len, plain.split("\n"))), 90)
         self.assertNotIn("\x1b[?", out)
+
+    def test_a_reader_that_leaves_early_is_no_error(self):
+        program = subprocess.Popen([sys.executable, str(PROGRAM), "--once", "--demo"], env=self.ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        program.stdout.close()
+        self.addCleanup(program.stderr.close)
+        self.assertEqual((program.stderr.read(), program.wait(20)), (b"", 0))
 
     def run_in_pty(self, act):
         nothing = tempfile.TemporaryDirectory()
@@ -403,6 +496,7 @@ class Program(unittest.TestCase):
 
     def test_so_does_being_terminated(self):
         self.run_in_pty(lambda pid, fd: os.kill(pid, signal.SIGTERM))
+        self.run_in_pty(lambda pid, fd: os.kill(pid, signal.SIGQUIT))      # what Ctrl-\\ sends
 
 
 if __name__ == "__main__":

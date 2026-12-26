@@ -10,7 +10,7 @@ import re
 import sys
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
@@ -20,7 +20,7 @@ sys.modules["agent_orb"] = orb
 _loader.exec_module(orb)
 
 COLS, ROWS, SIZE, LINE = 78, 36, 20, 1.2
-FPS, FROM, SECONDS, FADE = 10, 17.5, 11, 5      # FADE frames blend the end into the start
+FPS, FROM, SECONDS = 10, 17.5, 9     # ends while an agent waits
 FONTS = [ImageFont.truetype("/System/Library/Fonts/Menlo.ttc", SIZE, index=i) for i in (0, 1)]
 CELL_W, CELL_H = FONTS[0].getlength("M"), round(SIZE * LINE)
 THEMES = {"dark": ((13, 17, 23), (230, 237, 243)), "light": ((255, 255, 255), (31, 35, 40))}   # GitHub's own pages
@@ -65,16 +65,18 @@ def frames(theme):
         world.step(now, clock)
         waiting = world.waiting(now)
         spin.step(1 / FPS, world.working(now), waiting[0].site if waiting else None)
-        if clock >= FROM - FADE / FPS:
+        if clock >= FROM:
             yield view.draw(world, now, clock, spin.angle)
 
 
 def demo(theme):
-    shots = [paint(canvas, *THEMES[theme]) for canvas in frames(theme)]
-    before, shots = shots[:FADE], shots[FADE:]
-    for k, image in enumerate(before):
-        shots[k - FADE] = Image.blend(shots[k - FADE], image, (k + 1) / (FADE + 1))
-    save(shots, "demo-%s.webp" % theme)
+    """The loop closes through an empty page; the file starts on a full frame."""
+    back = THEMES[theme][0]
+    shots = [ImageOps.expand(paint(canvas, *THEMES[theme]), (0, 0, 0, CELL_H), back) for canvas in frames(theme)]
+    empty = Image.new("RGB", shots[0].size, back)
+    for k, strength in ((-2, .65), (-1, .3), (0, .3), (1, .65)):
+        shots[k] = Image.blend(empty, shots[k], strength)
+    save(shots[2:] + shots[:2], "demo-%s.webp" % theme)
 
 
 def film(theme):

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import cmath
+import errno
 import heapq
 import json
 import math
@@ -49,7 +50,7 @@ Site = Tuple[float, float]           # latitude, longitude on the sphere
 # Silicon nitride on silicon. Light reflects from the top and the bottom of the film, the two
 # reflections interfere, and the thickness decides which colour survives.
 
-FILM_INDEX = 2.02                    # refractive index of Si3N4
+FILM_INDEX = 2.02                    # refractive index of Si3N4 for green light
 FILM_START = 300                     # nm on a fresh wafer
 FILM_MAX = 480                       # nm covered by the colour table
 FILM_STEP = 6                        # nm per table entry
@@ -62,12 +63,13 @@ def film_tint(nm: float) -> Tuple[float, float]:
     def lobe(lam: float, mid: float, lo: float, hi: float) -> float:
         return math.exp(-0.5 * ((lam - mid) / (lo if lam < mid else hi)) ** 2)
 
-    r1 = (1 - FILM_INDEX) / (1 + FILM_INDEX)
     xyz, white = [0.0] * 3, [0.0] * 3
     for lam in range(390, 731, 10):
-        silicon = 3.44 + 0.23 / ((lam / 1000) ** 2 - 0.085)
-        r2 = (FILM_INDEX - silicon) / (FILM_INDEX + silicon)
-        turn = cmath.exp(-4j * math.pi * FILM_INDEX * nm / lam)
+        um2 = (lam / 1000) ** 2
+        nitride = math.sqrt(1 + 2.8939 / (1 - .13967 ** 2 / um2))   # Philipp (1973)
+        silicon = 3.457 + .126 / (um2 - .1004)                      # fits Green (2008) to 0.15
+        r1, r2 = (1 - nitride) / (1 + nitride), (nitride - silicon) / (nitride + silicon)
+        turn = cmath.exp(-4j * math.pi * nitride * nm / lam)
         reflected = abs((r1 + r2 * turn) / (1 + r1 * r2 * turn)) ** 2
         # CIE 1931 colour matching, multi-lobe fit from Wyman, Sloan and Shirley (2013)
         eye = (1.056 * lobe(lam, 599.8, 37.9, 31.0) + .362 * lobe(lam, 442.0, 16.0, 26.7)
@@ -393,9 +395,13 @@ def parse_time(stamp: str) -> float:
 class ClaudeLog:
     """One Claude Code transcript: ~/.claude/projects/<project>/<session>.jsonl"""
 
+    ENDS_NOTHING = (None, "tool_use", "pause_turn")    # stop reasons after which the agent goes on
+    LOCAL = ("<command-", "<local-command-", "<bash-")  # commands that the user runs, not prompts
+
     def __init__(self, path: str, billed: Dict[str, int]) -> None:
         self.agent = os.path.basename(path)[:-len(".jsonl")]
-        self.billed = billed         # message id -> tokens counted; ids repeat within and across files
+        # tokens counted per message, and 0 per call: ids repeat within and across files
+        self.billed = billed
         self.parent = ""
         parts = path.split(os.sep)
         if "subagents" in parts:
@@ -417,8 +423,11 @@ class ClaudeLog:
                 self.billed[ident] = used
             calls = [b for b in blocks if b.get("type") == "tool_use"]
             for b in calls:
-                yield base._replace(kind="call", tool=str(b.get("name", "")), ref=str(b.get("id", "")))
-            if message.get("stop_reason") in ("end_turn", "stop_sequence"):
+                ref = str(b.get("id") or "")
+                if ref not in self.billed:
+                    self.billed[ref] = 0
+                    yield base._replace(kind="call", tool=str(b.get("name", "")), ref=ref)
+            if message.get("stop_reason") not in self.ENDS_NOTHING:
                 yield base._replace(kind="end")
             elif any(b.get("name") == "SubagentHandback" for b in calls):
                 yield base._replace(kind="end")        # how a subagent reports back and stops
@@ -430,7 +439,8 @@ class ClaudeLog:
             yield base._replace(kind="done", ref=str(b.get("tool_use_id", "")), ok=not b.get("is_error"))
         if not results and not record.get("isMeta"):
             text = content if isinstance(content, str) else "".join(str(b.get("text", "")) for b in blocks)
-            yield base._replace(kind="end" if text.startswith("[Request interrupted") else "prompt")
+            if not text.startswith(self.LOCAL):
+                yield base._replace(kind="end" if text.startswith("[Request interrupted") else "prompt")
 
 
 class CodexLog:
@@ -491,7 +501,7 @@ class Tail:
                     try:
                         record = json.loads(line)
                         events = list(self.log.parse(record)) if isinstance(record, dict) else []
-                    except (ValueError, KeyError, TypeError, AttributeError):
+                    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
                         continue     # neither format is documented; skip what we do not know
                     yield from events
         except OSError:
@@ -508,6 +518,7 @@ class Watcher:
                       (os.path.join(os.environ.get("CODEX_HOME") or os.path.join(home, ".codex"), "sessions"), CodexLog)]
         self.tails: Dict[str, Tail] = {}
         self.billed: Dict[str, int] = {}
+        self.stop = threading.Event()
 
     def discover(self) -> None:
         for root, kind in self.roots:
@@ -523,21 +534,27 @@ class Watcher:
                         pass
 
     def poll(self) -> List[Event]:
-        found = [e for tail in list(self.tails.values()) for e in tail.read() if e.at >= self.since]
+        found: List[Event] = []
+        for tail in list(self.tails.values()):
+            for e in tail.read():
+                if self.stop.is_set():
+                    return []
+                if e.at >= self.since:
+                    found.append(e)
         found.sort(key=lambda e: e.at)
         return found
 
     def follow(self, out: "queue.SimpleQueue[List[Event]]") -> None:
         """Runs in a thread: new lines every quarter second, new files every three."""
         rounds = 0
-        while True:
+        while not self.stop.is_set():
             if rounds % 12 == 0:
                 self.discover()
             events = self.poll()
             if events or rounds == 0:
                 out.put(events)
             rounds += 1
-            time.sleep(.25)
+            self.stop.wait(.25)
 
 
 # ── What the agents are doing ─────────────────────────────────────────────────────────────────
@@ -548,6 +565,7 @@ SPAWNS = {"Agent", "Task", "Workflow", "spawn_agent"}
 ASKS = {"AskUserQuestion", "ExitPlanMode", "request_user_input"}
 WAIT = 600                           # seconds an unanswered agent stays on the sphere
 LOST = 1800                          # seconds without a word before an agent is taken off
+ASKED = 4 * 3600                     # the same for an agent with an open question
 GOLDEN = math.pi * (3 - math.sqrt(5))
 MAX_DROPS = 14
 
@@ -578,7 +596,7 @@ class Agent:
         """waiting, running, thinking or gone"""
         quiet = now - self.last
         if any(tool in ASKS for tool, _ in self.open.values()):
-            return "waiting"
+            return "waiting" if quiet < ASKED else "gone"
         if self.ended:
             return "gone" if self.parent or quiet > WAIT else "waiting"
         if quiet > (LOST if self.open or not self.parent else LOST / 10):
@@ -605,6 +623,13 @@ class World:
     def wafer(self) -> int:
         return int(self.tokens / TOKENS_PER_NM // FILM_START) + 1
 
+    def _new_day(self, at: float) -> None:
+        """A new day starts on a fresh wafer."""
+        if at >= self.day + 23 * 3600:   # the shortest day there is; saves looking up every date
+            midnight = day_start(at)
+            if midnight > self.day:
+                self.day, self.tokens, self.messages, self.calls = midnight, 0, 0, 0
+
     def _place(self, a: Agent) -> None:
         """Give an agent its number and its spot, the first time either is needed."""
         if a.placed:
@@ -623,10 +648,7 @@ class World:
 
     def feed(self, e: Event, clock: Optional[float]) -> None:
         """Take in one event. With clock None it is history: counted, but no drop falls."""
-        if e.at >= self.day + 86400 or not self.day:
-            midnight = day_start(e.at)
-            if midnight > self.day:  # a new day starts on a fresh wafer
-                self.day, self.tokens, self.messages, self.calls = midnight, 0, 0, 0
+        self._new_day(e.at)
         if e.kind == "tokens":
             self.tokens += e.tokens
             self.messages += bool(e.ref)
@@ -646,7 +668,8 @@ class World:
             a.open.clear()
             a.ended, a.since, weight = False, e.at, 1.4
         elif e.kind == "call":
-            a.open[e.ref or str(self.calls)] = (e.tool, e.at)
+            if e.ref:                # without one, no result can be told to belong to it
+                a.open[e.ref] = (e.tool, e.at)
             a.ended, a.since, weight = False, e.at, weight_of(e.tool)
         elif e.kind == "done":
             a.open.pop(e.ref, None)
@@ -670,9 +693,11 @@ class World:
             self.drops.remove(min(self.drops[:-1], key=lambda d: abs(d.weight) * math.exp(d.born - clock)))
 
     def step(self, now: float, clock: float, taps: bool = True) -> None:
+        self._new_day(now)
         self.drops = [d for d in self.drops if clock - d.born < Wave.LIFE]
-        for ident in [i for i, a in self.agents.items() if a.state(now) == "gone"]:
-            del self.agents[ident]
+        there = {i for i, a in self.agents.items() if a.state(now) != "gone"}
+        there |= {self.agents[i].parent for i in there}    # a parent stays as long as its subagents
+        self.agents = {i: a for i, a in self.agents.items() if i in there}
         for a in list(self.agents.values()):
             self._place(a)
         for a in self.waiting(now) if taps else ():
@@ -730,14 +755,20 @@ class Source:
     def over(self, clock: float) -> bool:
         return False
 
+    def close(self) -> None:
+        pass
+
 
 class Live(Source):
     """The logs as they are being written."""
 
     def __init__(self) -> None:
         self.batches: "queue.SimpleQueue[List[Event]]" = queue.SimpleQueue()
-        watcher = Watcher(day_start(time.time()))
-        threading.Thread(target=watcher.follow, args=(self.batches,), daemon=True).start()
+        self.watcher = Watcher(day_start(time.time()))
+        threading.Thread(target=self.watcher.follow, args=(self.batches,), daemon=True).start()
+
+    def close(self) -> None:
+        self.watcher.stop.set()
 
     def now(self, clock: float) -> float:
         return time.time()
@@ -868,7 +899,8 @@ class Host:
 
     def _mac(self) -> None:
         def ask(*command: str) -> str:
-            return subprocess.run(command, capture_output=True, text=True, timeout=4, check=True).stdout
+            return subprocess.run(command, capture_output=True, text=True, timeout=4, check=True,
+                                  env=dict(os.environ, LC_ALL="C")).stdout
         self.cpu = min(100.0, sum(map(float, ask("ps", "-A", "-o", "%cpu=").split())) / (os.cpu_count() or 1))
         pages = ask("vm_stat")
         size = int(re.findall(r"page size of (\d+)", pages)[0])
@@ -886,7 +918,7 @@ def cells(text: str) -> List[str]:
     """One entry per column: a wide character is followed by an empty one. Control characters
     are dropped, so a directory name cannot send escapes to the terminal."""
     out: List[str] = []
-    for c in text:
+    for c in unicodedata.normalize("NFC", text):
         if c.isprintable() and not unicodedata.combining(c):
             out += [c, ""] if unicodedata.east_asian_width(c) in "WF" else [c]
     return out
@@ -971,35 +1003,46 @@ class Canvas:
 
 class Terminal:
     """Owns the tty: alternate screen, single keys, mouse, and putting everything back."""
-    ENTER = "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h"
-    LEAVE = "\x1b[0m\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l"
+    ENTER = "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?2004h"
+    LEAVE = "\x1b[0m\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l"
+    # a control sequence, a reply to a question, a function key, Alt with a key, or one plain byte
+    TOKEN = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1bO.|\x1b[^][O\x1b]|\x1b(?=\x1b)|[^\x1b]", re.S)
+    PASTE, PASTED = b"\x1b[200~", b"\x1b[201~"
 
     def __init__(self) -> None:
         self.fd = sys.stdin.fileno()
         self.saved = termios.tcgetattr(self.fd)
-        self.pending = b""
+        self.pending, self.heard, self.pasting = b"", 0.0, False
         self.shown: Optional[Canvas] = None
 
-    def __enter__(self) -> "Terminal":
-        tty.setcbreak(self.fd)
+    def _take(self) -> None:
+        while True:
+            try:
+                tty.setcbreak(self.fd)
+                break
+            except termios.error as e:   # stopped again on the way back from the background
+                if e.args[0] != errno.EINTR:
+                    raise
         self.write(self.ENTER)
-        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-        signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))
+
+    def __enter__(self) -> "Terminal":
+        self._take()
+        for end in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+            signal.signal(end, lambda *_: sys.exit(0))
         signal.signal(signal.SIGTSTP, self._suspend)
         return self
 
     def __exit__(self, *_) -> None:
         try:
             self.write(self.LEAVE)
-            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
+            termios.tcsetattr(self.fd, termios.TCSAFLUSH, self.saved)   # unread keys are not for the shell
         except (OSError, termios.error):
             pass                     # the terminal is already gone
 
     def _suspend(self, *_) -> None:
         self.__exit__()
         os.kill(os.getpid(), signal.SIGSTOP)
-        tty.setcbreak(self.fd)       # continues here after fg
-        self.write(self.ENTER)
+        self._take()                 # continues here after fg
         self.shown = None
 
     def write(self, text: str) -> None:
@@ -1008,22 +1051,39 @@ class Terminal:
             data = data[os.write(sys.stdout.fileno(), data):]
 
     def show(self, canvas: Canvas) -> int:
-        body = canvas.update(self.shown)
-        self.shown = canvas
+        old, self.shown = self.shown, canvas    # in this order: a suspend in update() clears shown
+        body = canvas.update(old)
         if body:                     # synchronized update: the terminal swaps the frame in one go
             self.write("\x1b[?2026h" + body + "\x1b[?2026l")
         return len(body)
 
     def keys(self, wait: float) -> List[str]:
-        """Keys and mouse reports that arrive within `wait` seconds."""
+        """Keys and mouse reports that arrive within `wait` seconds. Pasted text is ignored."""
         if select.select([self.fd], [], [], max(0.0, wait))[0]:
-            data = os.read(self.fd, 1024)
+            data = os.read(self.fd, 4096)
             if not data:
                 sys.exit(0)
-            self.pending += data
-        found = re.findall(rb"\x1b\[<[\d;]+[mM]|\x1b\[[\d;?]*[A-Za-z]|\x1bO.|[^\x1b]", self.pending)
-        self.pending = self.pending[sum(map(len, found)):][-32:] if found else self.pending[-32:]
-        return [k.decode("ascii", "replace") for k in found]
+            self.pending, self.heard = self.pending + data, time.monotonic()
+        elif time.monotonic() - self.heard > .5:
+            self.pending = b""       # the rest of that sequence is not coming
+        found, at = [], 0
+        while True:
+            if self.pasting:
+                end = self.pending.find(self.PASTED, at)
+                if end < 0:
+                    at = max(at, len(self.pending) - len(self.PASTED) + 1)
+                    break
+                self.pasting, at = False, end + len(self.PASTED)
+            token = self.TOKEN.match(self.pending, at)
+            if not token:            # nothing left, or a sequence that is still arriving
+                break
+            at = token.end()
+            if token.group() == self.PASTE:
+                self.pasting = True
+            else:
+                found.append(token.group().decode("ascii", "replace"))
+        self.pending = self.pending[at:][-4096:]
+        return found
 
     def is_dark(self) -> bool:
         """Ask for the background colour. Every terminal answers the second question, so if that
@@ -1071,7 +1131,7 @@ def amount(n: int) -> str:
 
 class View:
     """Lays out the sphere, the list of agents and the line of figures."""
-    KEYS = "q quit   p palette   r replay today   click or scroll on the sphere"
+    KEYS = "q quit   p palette   r replay today   d demo   click or scroll on the sphere"
 
     def __init__(self, dark: bool = True, depth: int = 1 << 24, green: bool = False) -> None:
         self.dark, self.depth, self.green = dark, depth, green
@@ -1176,18 +1236,28 @@ def snapshot(args: argparse.Namespace) -> None:
         for e in watcher.poll():
             world.feed(e, None)
         world.step(now, clock, taps=False)
-    print(view.draw(world, now, clock, spin.angle, "demo" if args.demo else "").text())
+    sys.stdout.reconfigure(errors="replace")           # type: ignore[union-attr]
+    print(view.draw(world, now, clock, spin.angle, "demo" if args.demo else "").text(), flush=True)
 
 
 def play(args: argparse.Namespace) -> None:
     source: Source
     if args.replay:
+        day = time.strftime("%Y-%m-%d", time.localtime(args.replay))
+        print("Reading the logs since %s" % day, end="", flush=True)
         source = Replay(args.replay)
+        print("\r\x1b[K", end="", flush=True)
         if not source.events:
-            sys.exit("agent-orb: no agent logs for " + time.strftime("%Y-%m-%d", time.localtime(args.replay)))
+            sys.exit("agent-orb: no agent logs for " + day)
     else:
         source = Demo(time.monotonic()) if args.demo else Live()
     host, world, spin = Host(), World(), Spin()
+
+    def switch(to: Source) -> None:
+        nonlocal source, world
+        source.close()
+        source, world = to, World()
+
     with Terminal() as term:
         dark = term.is_dark() if args.theme == "auto" else args.theme == "dark"
         view = View(dark, color_depth(), args.green)
@@ -1206,7 +1276,7 @@ def play(args: argparse.Namespace) -> None:
             view.fit(max(1, size.columns), max(1, size.lines), term.aspect())
             term.show(view.draw(world, now, clock, spin.angle, source.label, host, clock < hint))
             if source.over(clock):
-                source, world = Live(), World()
+                switch(Live())
             busy = world.drops or abs(spin.speed) > 1
             due = clock + 1 / (args.fps if busy else min(args.fps, 12))
             while True:
@@ -1227,9 +1297,9 @@ def play(args: argparse.Namespace) -> None:
                     elif key == "?":
                         hint = time.monotonic() + 5
                     elif key == "d":
-                        source, world = Live() if isinstance(source, Demo) else Demo(time.monotonic()), World()
+                        switch(Live() if isinstance(source, Demo) else Demo(time.monotonic()))
                     elif key == "r":
-                        source, world = Replay(day_start(time.time())), World()
+                        switch(Replay(day_start(time.time())))
                 if due - time.monotonic() <= 0:
                     break
 
@@ -1257,7 +1327,7 @@ def main() -> None:
     parser.add_argument("--fps", type=int, default=24, choices=range(1, 61), metavar="1-60", help="frame rate while something moves (default 24)")
     parser.add_argument("--version", action="version", version="agent-orb " + __version__)
     args = parser.parse_args()
-    still = args.once or not (sys.stdin.isatty() and sys.stdout.isatty())
+    still = args.once or not all(stream and stream.isatty() for stream in (sys.stdin, sys.stdout))
     if still and args.replay:
         parser.error("--replay needs a terminal to play in")
     try:
@@ -1265,8 +1335,10 @@ def main() -> None:
             snapshot(args)
         else:
             play(args)
-    except (KeyboardInterrupt, BrokenPipeError):
+    except KeyboardInterrupt:
         pass
+    except BrokenPipeError:          # so that Python does not complain about it once more on exit
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 
 
 if __name__ == "__main__":
